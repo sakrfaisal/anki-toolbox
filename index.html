@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Anki Toolbox — Local APKG Engine PoC</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <main class="workstation">
+      <header class="workstation-header">
+        <h1>Anki Toolbox</h1>
+        <p class="subtitle">
+          Local modern <code>.apkg</code> inspector and single-note Back editor. Runs in a browser Web Worker; no package data leaves this device.
+        </p>
+      </header>
+
+      <section class="surface" aria-labelledby="package-heading">
+        <h2 id="package-heading">Choose package</h2>
+        <div class="file-row">
+          <div class="field">
+            <label for="apkg-file">Modern Anki package (.apkg)</label>
+            <input
+              type="file"
+              id="apkg-file"
+              name="apkg-file"
+              accept=".apkg,.colpkg"
+              aria-describedby="file-hint"
+            />
+            <span id="file-hint" class="hint">
+              Requires a modern Anki 23.10+ export (<code>meta</code> + <code>collection.anki21b</code>; tested against Anki 26.9.4). Original file stays untouched.
+            </span>
+          </div>
+          <div class="file-actions">
+            <button type="button" id="cancel-btn" class="btn-secondary" disabled>
+              Cancel &amp; Clear
+            </button>
+          </div>
+        </div>
+
+        <div id="status-banner" class="status-banner" role="status" aria-live="polite">
+          Select a modern .apkg file to inspect.
+        </div>
+      </section>
+
+      <section id="inspect-section" class="surface" aria-labelledby="inspect-heading" hidden>
+        <h2 id="inspect-heading">Package summary</h2>
+        <dl class="summary-grid">
+          <div class="summary-item">
+            <dt>Decks</dt>
+            <dd id="sum-decks">—</dd>
+          </div>
+          <div class="summary-item">
+            <dt>Notes / Cards</dt>
+            <dd id="sum-notes-cards">—</dd>
+          </div>
+          <div class="summary-item">
+            <dt>Scheduling &amp; Reviews</dt>
+            <dd id="sum-scheduling">—</dd>
+          </div>
+          <div class="summary-item">
+            <dt>Presets</dt>
+            <dd id="sum-presets">—</dd>
+          </div>
+          <div class="summary-item">
+            <dt>Media Files</dt>
+            <dd id="sum-media">—</dd>
+          </div>
+          <div class="summary-item">
+            <dt>Local Media Refs</dt>
+            <dd id="sum-media-refs">—</dd>
+          </div>
+        </dl>
+        <p id="unsupported-summary" class="hint" hidden></p>
+        <div class="summary-actions">
+          <button type="button" id="export-noop-btn" class="btn-secondary" disabled>
+            Export without edits
+          </button>
+        </div>
+      </section>
+
+      <section id="edit-section" class="surface" aria-labelledby="edit-heading" hidden>
+        <h2 id="edit-heading">Edit one Basic note</h2>
+        <form id="edit-form" novalidate>
+          <div class="field">
+            <label for="note-select">Canonical Basic note</label>
+            <select id="note-select" name="note-id"></select>
+          </div>
+
+          <div class="field">
+            <span class="field-label">Front (read-only text)</span>
+            <pre id="note-front" class="readonly-text"></pre>
+          </div>
+
+          <div class="field">
+            <label for="back-prefix">Back (plain-text editable prefix)</label>
+            <textarea
+              id="back-prefix"
+              name="back-prefix"
+              rows="3"
+              aria-describedby="back-hint back-error"
+              autocomplete="off"
+            ></textarea>
+            <span id="back-hint" class="hint">
+              Plain text only. Markup (<code>&lt;</code>, <code>&gt;</code>), <code>[sound:...]</code>, template braces, and blank values are rejected.
+            </span>
+            <span id="back-error" class="error-text" role="alert" hidden></span>
+          </div>
+
+          <div id="suffix-group" class="field" hidden>
+            <span class="field-label">Preserved Back HTML / media suffix (read-only)</span>
+            <pre id="back-suffix" class="readonly-text"></pre>
+          </div>
+
+          <div class="diff-section" aria-label="Before and after Back comparison">
+            <div class="card-face">
+              <h3>Before (Back)</h3>
+              <pre id="diff-before" class="readonly-text"></pre>
+            </div>
+            <div class="card-face">
+              <h3>After (Back)</h3>
+              <pre id="diff-after" class="readonly-text"></pre>
+            </div>
+          </div>
+
+          <div class="export-actions">
+            <button type="submit" id="export-edit-btn" class="btn-primary">
+              Export Edited .apkg
+            </button>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

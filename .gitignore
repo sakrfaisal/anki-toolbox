@@ -1,0 +1,6 @@
+.venv/
+node_modules/
+dist/
+fixtures/
+.tmp-test/
+__pycache__/
