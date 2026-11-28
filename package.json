@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify:engine": "node scripts/verify_engine.mjs",
+    "verify:fixtures": "node scripts/verify_fixtures.mjs"
   },
   "dependencies": {
     "ankipack": "0.3.1",

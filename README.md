@@ -36,13 +36,20 @@ Browser-local proof of concept for inspecting and safely editing a single canoni
   ```sh
   npm run dev
   ```
-- **Generate Reproducible Fixtures** (using official Anki 26.9.4):
+- **Generate Reproducible Fixtures** (PoC + M1 `.anki21b`/`.anki21`/`.anki2` + `fixtures/manifest.json`, using official Anki 26.9.4):
   ```sh
   .venv/bin/python scripts/generate_fixtures.py
+  # Optional scale decks (5 MiB, 25 MiB, ~49.5 MiB <= 50 MiB limit) into fixtures/scale/:
+  .venv/bin/python scripts/generate_fixtures.py --scale 5,25,50
   ```
 - **Run Engine & Boundary Checks**:
   ```sh
-  node scripts/verify_engine.mjs
+  npm run verify:engine
+  ```
+- **Run M1 Fixture Matrix & Scale Checks (Engine + Anki 26.9.4 Contract)**:
+  ```sh
+  .venv/bin/python scripts/verify_fixtures_contract.py
+  npm run verify:fixtures
   ```
 - **Run Independent Package-Level & 3-Profile Anki 26.9.4 Contract Verification**:
   ```sh
