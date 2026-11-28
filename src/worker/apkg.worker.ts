@@ -3,45 +3,14 @@ import sqlWasmUrl from "sql.js/dist/sql-wasm-browser.wasm?url";
 import { ApkgSession } from "../engine/apkg-engine.ts";
 import { PACKAGE_LIMITS } from "../engine/limits.ts";
 import {
+  BatchEditError,
   EngineError,
-  type ExportResult,
-  type PackageInspection,
   type SerializedEngineError,
+  type WorkerRequest,
+  type WorkerResponse,
 } from "../engine/types.ts";
 
-export type WorkerRequest =
-  | {
-      type: "open";
-      requestId: number;
-      file: File;
-    }
-  | {
-      type: "export-edit";
-      requestId: number;
-      noteId: number;
-      newPrefix: string;
-    }
-  | {
-      type: "export-noop";
-      requestId: number;
-    };
-
-export type WorkerResponse =
-  | {
-      type: "opened";
-      requestId: number;
-      inspection: PackageInspection;
-    }
-  | {
-      type: "exported";
-      requestId: number;
-      result: ExportResult;
-    }
-  | {
-      type: "error";
-      requestId: number;
-      error: SerializedEngineError;
-    };
+export type { WorkerRequest, WorkerResponse } from "../engine/types.ts";
 
 let sqlPromise: Promise<SqlJsStatic> | null = null;
 let activeSession: ApkgSession | null = null;
@@ -63,6 +32,13 @@ function serializeError(err: unknown): SerializedEngineError {
     code: "INTERNAL_ERROR",
     message: err instanceof Error ? err.message : "Unexpected worker error.",
   };
+}
+
+function requireSession(): ApkgSession {
+  if (!activeSession) {
+    throw new EngineError("CORRUPT_PACKAGE", "No active package is open.");
+  }
+  return activeSession;
 }
 
 self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
@@ -94,34 +70,79 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
-    if (msg.type === "export-noop") {
-      if (!activeSession) {
-        throw new EngineError("CORRUPT_PACKAGE", "No active package is open.");
-      }
-      const result = await activeSession.exportNoop();
+    if (msg.type === "search") {
+      const session = requireSession();
+      const res = session.search({
+        query: msg.query,
+        deckFilter: msg.deckFilter,
+        notetypeFilter: msg.notetypeFilter,
+        page: msg.page,
+        pageSize: msg.pageSize,
+      });
       const response: WorkerResponse = {
-        type: "exported",
+        type: "search-result",
         requestId: msg.requestId,
-        result,
+        totalMatches: res.totalMatches,
+        page: res.page,
+        pageSize: res.pageSize,
+        items: res.items,
       };
-      self.postMessage(response, { transfer: [result.bytes.buffer] });
+      self.postMessage(response);
       return;
     }
 
-    if (msg.type === "export-edit") {
-      if (!activeSession) {
-        throw new EngineError("CORRUPT_PACKAGE", "No active package is open.");
-      }
-      const result = await activeSession.exportWithBackEdit(
-        msg.noteId,
-        msg.newPrefix
-      );
+    if (msg.type === "get-note") {
+      const session = requireSession();
+      const note = session.getNote(msg.noteId);
       const response: WorkerResponse = {
-        type: "exported",
+        type: "note-detail",
         requestId: msg.requestId,
-        result,
+        note,
       };
-      self.postMessage(response, { transfer: [result.bytes.buffer] });
+      self.postMessage(response);
+      return;
+    }
+
+    if (msg.type === "validate-batch") {
+      const session = requireSession();
+      const validation = session.validateBatch(msg.edits);
+      const response: WorkerResponse = {
+        type: "batch-validated",
+        requestId: msg.requestId,
+        valid: validation.valid,
+        fieldErrors: validation.fieldErrors,
+        diffs: validation.diffs,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (msg.type === "export-batch") {
+      const session = requireSession();
+      try {
+        const result = await session.exportBatch(msg.edits);
+        const response: WorkerResponse = {
+          type: "exported",
+          requestId: msg.requestId,
+          result,
+        };
+        self.postMessage(response, { transfer: [result.bytes.buffer] });
+      } catch (err) {
+        if (err instanceof BatchEditError) {
+          const response: WorkerResponse = {
+            type: "batch-error",
+            requestId: msg.requestId,
+            error: {
+              code: "INVALID_EDIT",
+              message: err.message,
+              fieldErrors: err.fieldErrors,
+            },
+          };
+          self.postMessage(response);
+          return;
+        }
+        throw err;
+      }
       return;
     }
   } catch (err) {

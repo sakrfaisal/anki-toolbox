@@ -1,7 +1,11 @@
-import { validateBackPrefixEdit } from "./engine/apkg-engine.ts";
 import { PACKAGE_LIMITS } from "./engine/limits.ts";
-import type { BasicNoteSummary, PackageInspection } from "./engine/types.ts";
-import type { WorkerRequest, WorkerResponse } from "./worker/apkg.worker.ts";
+import type {
+  NoteDetail,
+  NoteListItem,
+  PackageInspection,
+  WorkerRequest,
+  WorkerResponse,
+} from "./engine/types.ts";
 
 const fileInput = document.getElementById("apkg-file") as HTMLInputElement;
 const cancelBtn = document.getElementById("cancel-btn") as HTMLButtonElement;
@@ -35,6 +39,8 @@ const exportNoopBtn = document.getElementById("export-noop-btn") as HTMLButtonEl
 let activeWorker: Worker | null = null;
 let currentRequestId = 0;
 let currentInspection: PackageInspection | null = null;
+let currentNotes: NoteListItem[] = [];
+let activeNoteDetail: NoteDetail | null = null;
 let isBusy = false;
 
 function setStatus(message: string, tone: "info" | "error" = "info"): void {
@@ -44,7 +50,8 @@ function setStatus(message: string, tone: "info" | "error" = "info"): void {
 
 function setBusy(busy: boolean): void {
   isBusy = busy;
-  exportEditBtn.disabled = busy || !currentInspection || currentInspection.basicNotes.length === 0;
+  exportEditBtn.disabled =
+    busy || !currentInspection || currentInspection.editableNoteCount === 0;
   exportNoopBtn.disabled = busy || !currentInspection;
   cancelBtn.disabled = !fileInput.value;
   cancelBtn.hidden = cancelBtn.disabled;
@@ -66,6 +73,8 @@ function clearState(statusMessage: string): void {
   currentRequestId++;
   terminateWorker();
   currentInspection = null;
+  currentNotes = [];
+  activeNoteDetail = null;
   fileInput.value = "";
   closeWorkspace();
   noteSelect.replaceChildren();
@@ -108,32 +117,95 @@ function postToWorker(req: WorkerRequest): void {
   activeWorker!.postMessage(req);
 }
 
+function editableTargetFieldIndex(note: NoteDetail): number {
+  if (note.eligibility === "cloze") return 0;
+  return note.fields.length > 1 ? 1 : 0;
+}
+
 function handleWorkerMessage(event: MessageEvent<WorkerResponse>): void {
   const msg = event.data;
   if (msg.requestId !== currentRequestId) {
-    // Discard stale results from cancelled or superseded requests
     return;
   }
 
-  setBusy(false);
-
   if (msg.type === "error") {
+    setBusy(false);
     setStatus(msg.error.message, "error");
+    return;
+  }
+
+  if (msg.type === "batch-error") {
+    setBusy(false);
+    const firstErr = msg.error.fieldErrors[0]?.message ?? msg.error.message;
+    backPrefixInput.setAttribute("aria-invalid", "true");
+    backError.hidden = false;
+    backError.textContent = firstErr;
+    setStatus(firstErr, "error");
     return;
   }
 
   if (msg.type === "opened") {
     currentInspection = msg.inspection;
     renderInspection(msg.inspection);
-    setStatus(
-      `Opened ${msg.inspection.fileName}.`,
-      "info"
-    );
+    if (msg.inspection.editableNoteCount > 0) {
+      currentRequestId++;
+      postToWorker({
+        type: "search",
+        requestId: currentRequestId,
+        query: "",
+        page: 0,
+        pageSize: 50,
+      });
+    } else {
+      setBusy(false);
+      setStatus(`Opened ${msg.inspection.fileName}.`, "info");
+    }
+    return;
+  }
+
+  if (msg.type === "search-result") {
+    currentNotes = msg.items.filter((n) => n.eligibility !== "readonly");
+    populateNoteSelect(currentNotes);
+    if (currentNotes.length > 0) {
+      currentRequestId++;
+      postToWorker({
+        type: "get-note",
+        requestId: currentRequestId,
+        noteId: currentNotes[0].noteId,
+      });
+    } else {
+      setBusy(false);
+      setStatus(`Opened ${currentInspection?.fileName ?? "package"}.`, "info");
+    }
+    return;
+  }
+
+  if (msg.type === "note-detail") {
+    activeNoteDetail = msg.note;
+    renderNoteDetail(msg.note);
     setBusy(false);
+    if (currentInspection) {
+      setStatus(`Opened ${currentInspection.fileName}.`, "info");
+    }
+    return;
+  }
+
+  if (msg.type === "batch-validated") {
+    if (msg.valid) {
+      backPrefixInput.removeAttribute("aria-invalid");
+      backError.hidden = true;
+      backError.textContent = "";
+    } else {
+      backPrefixInput.setAttribute("aria-invalid", "true");
+      backError.hidden = false;
+      backError.textContent =
+        msg.fieldErrors[0]?.message ?? "Invalid field edit.";
+    }
     return;
   }
 
   if (msg.type === "exported") {
+    setBusy(false);
     const { bytes, fileName, mode } = msg.result;
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
@@ -156,103 +228,71 @@ function handleWorkerMessage(event: MessageEvent<WorkerResponse>): void {
   }
 }
 
+function formatLabel(format: PackageInspection["format"]): string {
+  if (format === "anki21b") return "Modern (.anki21b)";
+  if (format === "anki21") return "Legacy (.anki21)";
+  return "Legacy (.anki2)";
+}
+
 function renderInspection(info: PackageInspection): void {
   workbench.hidden = false;
   workstation.classList.add("has-package");
-  packageFormat.textContent = info.format === "legacy" ? "Legacy APKG" : "Modern APKG";
+  packageFormat.textContent = formatLabel(info.format);
   sumDecks.textContent = `${info.deckCount} (${info.deckNames.map((name) => name.replaceAll("::", " › ")).join(", ")})`;
   sumNotesCards.textContent = `${info.noteCount} notes / ${info.cardCount} cards`;
   const reviews = info.revlogCount;
-  sumScheduling.textContent = reviews > 0
-    ? `${reviews} recorded ${reviews === 1 ? "review" : "reviews"}`
-    : (info.hasScheduling ? "Scheduling included" : "No study history in this file");
+  sumScheduling.textContent =
+    reviews > 0
+      ? `${reviews} recorded ${reviews === 1 ? "review" : "reviews"}`
+      : info.hasScheduling
+        ? "Scheduling included"
+        : "No study history in this file";
   sumPresets.textContent =
     info.presetNames.length > 0 ? info.presetNames.join(", ") : "None";
   sumMedia.textContent = `${info.mediaFileCount} files`;
   sumMediaRefs.textContent =
-    info.mediaRefs.missingNames.length === 0
+    info.missingMediaNames.length === 0
       ? `${info.mediaRefs.availableCount} of ${info.mediaRefs.referencedCount} found`
-      : `${info.mediaRefs.missingNames.length} missing: ${info.mediaRefs.missingNames.join(", ")}`;
+      : `${info.missingMediaNames.length} missing: ${info.missingMediaNames.join(", ")}`;
 
-  const count = info.unsupportedNoteCount;
+  const count = info.readonlyNoteCount;
   editSection.hidden = false;
-  editForm.hidden = info.basicNotes.length === 0;
+  editForm.hidden = info.editableNoteCount === 0;
   emptyEditor.hidden = !editForm.hidden;
   unsupportedSummary.hidden = editForm.hidden || count === 0;
   unsupportedSummary.textContent = `${count} ${count === 1 ? "note" : "notes"} outside the editing scope will be preserved.`;
-  if (editForm.hidden) return;
+}
 
+function populateNoteSelect(notes: NoteListItem[]): void {
   const options = document.createDocumentFragment();
-  for (const note of info.basicNotes) {
+  for (const note of notes) {
     const option = document.createElement("option");
-    option.value = String(note.id);
-    const front = note.frontText
-      .replace(/<[^>]*>|\[sound:[^\]]*\]/gi, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 40);
-    const back = note.backEditablePrefix.replace(/\s+/g, " ").trim().slice(0, 28);
+    option.value = String(note.noteId);
+    const front = note.previewFront.slice(0, 40);
+    const back = note.previewBackOrText.slice(0, 28);
     option.textContent = `${front || back || "Untitled note"} (${note.deckName.replaceAll("::", " › ")})`;
     options.append(option);
   }
   noteSelect.replaceChildren(options);
-  selectNote(info.basicNotes[0]);
 }
 
-function selectedNote(): BasicNoteSummary | undefined {
-  if (!currentInspection) return undefined;
-  const id = Number(noteSelect.value);
-  return currentInspection.basicNotes.find((n) => n.id === id);
-}
+function renderNoteDetail(note: NoteDetail): void {
+  const targetIdx = editableTargetFieldIndex(note);
+  const frontField = note.fields[0]?.value ?? "";
+  const targetField = note.fields[targetIdx]?.value ?? "";
 
-function selectNote(note: BasicNoteSummary): void {
-  noteFront.textContent = note.frontText
-    .replace(/<br\s*\/?\s*>/gi, "\n")
-    .replace(/<[^>]*>|\[sound:[^\]]*\]/gi, "")
-    .trim() || "Image or audio only";
-  backPrefixInput.value = note.backEditablePrefix;
+  noteFront.textContent =
+    note.eligibility === "cloze"
+      ? `${note.notetypeName} (${note.eligibility})`
+      : frontField || "Empty";
+  backPrefixInput.value = targetField;
   backPrefixInput.removeAttribute("aria-invalid");
   backError.hidden = true;
   backError.textContent = "";
-
-  if (note.backPreservedSuffix.length > 0) {
-    suffixGroup.hidden = false;
-    backSuffix.textContent = note.backPreservedSuffix;
-  } else {
-    suffixGroup.hidden = true;
-    backSuffix.textContent = "";
-  }
-
-  updateDiffPreview(note);
-}
-
-function updateDiffPreview(note: BasicNoteSummary): void {
-  const validation = validateBackPrefixEdit(note.backRaw, backPrefixInput.value);
-  diffBefore.textContent = validation.beforeBack;
-  diffAfter.textContent = validation.afterBack;
-}
-
-function validateCurrentInput(showErrors: boolean): boolean {
-  const note = selectedNote();
-  if (!note) return false;
-
-  const validation = validateBackPrefixEdit(note.backRaw, backPrefixInput.value);
-  diffBefore.textContent = validation.beforeBack;
-  diffAfter.textContent = validation.afterBack;
-
-  if (validation.valid) {
-    backPrefixInput.removeAttribute("aria-invalid");
-    backError.hidden = true;
-    backError.textContent = "";
-    return true;
-  }
-
-  if (showErrors) {
-    backPrefixInput.setAttribute("aria-invalid", "true");
-    backError.hidden = false;
-    backError.textContent = validation.error ?? "Invalid Back field.";
-  }
-  return false;
+  suffixGroup.hidden = true;
+  backSuffix.textContent = "";
+  diffBefore.textContent = targetField;
+  diffAfter.textContent = targetField;
 }
 
 fileInput.addEventListener("change", () => {
@@ -269,9 +309,10 @@ fileInput.addEventListener("change", () => {
     return;
   }
 
-  // Cancel any in-flight work and clear previous package state before opening
   currentRequestId++;
   currentInspection = null;
+  currentNotes = [];
+  activeNoteDetail = null;
   closeWorkspace();
   createWorker();
   setBusy(true);
@@ -290,46 +331,42 @@ cancelBtn.addEventListener("click", () => {
 });
 
 noteSelect.addEventListener("change", () => {
-  const note = selectedNote();
-  if (note) {
-    selectNote(note);
-  }
+  const noteId = Number(noteSelect.value);
+  if (!Number.isInteger(noteId)) return;
+  currentRequestId++;
+  setBusy(true);
+  postToWorker({
+    type: "get-note",
+    requestId: currentRequestId,
+    noteId,
+  });
 });
 
 backPrefixInput.addEventListener("input", () => {
-  const note = selectedNote();
-  if (!note) return;
-  updateDiffPreview(note);
-  // Clear existing error immediately once resolved
-  if (backPrefixInput.getAttribute("aria-invalid") === "true") {
-    validateCurrentInput(true);
-  }
-});
-
-backPrefixInput.addEventListener("blur", () => {
-  validateCurrentInput(true);
+  if (!activeNoteDetail) return;
+  const targetIdx = editableTargetFieldIndex(activeNoteDetail);
+  diffBefore.textContent = activeNoteDetail.fields[targetIdx]?.value ?? "";
+  diffAfter.textContent = backPrefixInput.value;
 });
 
 editForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  if (isBusy || !currentInspection) return;
+  if (isBusy || !currentInspection || !activeNoteDetail) return;
 
-  const note = selectedNote();
-  if (!note) return;
-
-  if (!validateCurrentInput(true)) {
-    backPrefixInput.focus();
-    return;
-  }
-
+  const targetIdx = editableTargetFieldIndex(activeNoteDetail);
   currentRequestId++;
   setBusy(true);
   setStatus("Preparing your edited deck…");
   postToWorker({
-    type: "export-edit",
+    type: "export-batch",
     requestId: currentRequestId,
-    noteId: note.id,
-    newPrefix: backPrefixInput.value,
+    edits: [
+      {
+        noteId: activeNoteDetail.noteId,
+        fieldIndex: targetIdx,
+        newValue: backPrefixInput.value,
+      },
+    ],
   });
 });
 
@@ -340,7 +377,8 @@ exportNoopBtn.addEventListener("click", () => {
   setBusy(true);
   setStatus("Preparing a copy of your deck…");
   postToWorker({
-    type: "export-noop",
+    type: "export-batch",
     requestId: currentRequestId,
+    edits: [],
   });
 });

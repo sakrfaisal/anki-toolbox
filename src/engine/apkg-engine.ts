@@ -1,278 +1,113 @@
 import { unzipSync, zipSync } from "fflate";
-import { Decompress } from "fzstd";
 import { Collection, AnkipackError } from "ankipack";
 import type { SqlJsStatic } from "sql.js";
+import {
+  extractFieldMediaRefs,
+  fieldChecksum,
+  fieldIsEmpty,
+  stripHtmlPreservingMediaFilenames,
+  validateFieldStringSafety,
+} from "./anki-text.ts";
+import { validateClozeEdit } from "./cloze.ts";
 import { PACKAGE_LIMITS } from "./limits.ts";
 import {
+  classifyNotetype,
+  evaluateNoteEligibility,
+  expectedBasicCardOrds,
+  type NotetypeClassification,
+} from "./notetypes.ts";
+import { decodeMediaEntries, decodePackageMetaVersion } from "./protobuf.ts";
+import {
+  BatchEditError,
   EngineError,
-  type BackEditValidation,
-  type BasicNoteSummary,
+  type BatchNoteEdit,
+  type BatchValidationResult,
+  type DeckSummary,
   type ExportResult,
+  type FieldEditError,
   type MediaRefSummary,
+  type NoteCardSummary,
+  type NoteDetail,
+  type NoteDiffSummary,
+  type NoteEligibility,
+  type NoteFieldDetail,
+  type NoteListItem,
+  type NotetypeSummary,
+  type PackageFormat,
   type PackageInspection,
 } from "./types.ts";
+import {
+  decompressZstdBounded,
+  decompressZstdToBytes,
+  zstdRawFrame,
+} from "./zstd.ts";
 
-const IMG_SRC_RE = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
-const SOUND_RE = /\[sound:([^\]]+)\]/gi;
-const MARKUP_OR_TOPOLOGY_RE = /[<>]|\[sound:|\{\{|\}\}/i;
-const PRESERVED_SUFFIX_START_RE = /(<|\[sound:)/i;
-const ZSTD_CHUNK_SIZE = 16 * 1024;
+export { decompressZstdBounded, zstdRawFrame } from "./zstd.ts";
 
-/**
- * Splits a Basic note's Back field into an editable plain-text prefix and
- * a preserved HTML/media suffix so existing markup/media tokens stay intact.
- */
-export function splitBackField(backRaw: string): {
-  editablePrefix: string;
-  preservedSuffix: string;
-} {
-  const match = PRESERVED_SUFFIX_START_RE.exec(backRaw);
-  if (!match || match.index === undefined) {
-    return { editablePrefix: backRaw, preservedSuffix: "" };
-  }
-  return {
-    editablePrefix: backRaw.slice(0, match.index),
-    preservedSuffix: backRaw.slice(match.index),
-  };
+type CollectionMember = "collection.anki2" | "collection.anki21" | "collection.anki21b";
+type ArchiveEntries = Record<string, Uint8Array>;
+
+interface InternalNoteRecord {
+  noteId: number;
+  guid: string;
+  mid: number;
+  mod: number;
+  usn: number;
+  tags: string[];
+  fields: string[];
+  rawFlds: string;
+  deckName: string;
+  notetypeName: string;
+  sortFieldIndex: number;
+  eligibility: NoteEligibility;
+  readonlyReason?: string;
+  editableFieldIndices: Set<number>;
+  lockedFieldIndices: Set<number>;
+  lockReasons: Record<number, string>;
+  fieldNames: string[];
+  cards: NoteCardSummary[];
+  cardOrds: number[];
+  hasReviewedCard: boolean;
+  previewFront: string;
+  previewBackOrText: string;
+  searchCorpus: string;
 }
 
-/**
- * Validates a proposed edit to a canonical Basic note's Back prefix.
- * Rejects NUL, U+001F field separator, lone surrogates, oversized payloads,
- * blank faces, markup additions, and template topology tokens.
- */
-export function validateBackPrefixEdit(
-  backRaw: string,
-  newPrefix: string
-): BackEditValidation {
-  const { preservedSuffix } = splitBackField(backRaw);
-  const afterBack = `${newPrefix}${preservedSuffix}`;
-
-  if (newPrefix.includes("\0")) {
-    return {
-      valid: false,
-      error: "Back text cannot contain NUL characters.",
-      beforeBack: backRaw,
-      afterBack,
-      changed: afterBack !== backRaw,
-    };
-  }
-
-  if (newPrefix.includes("\x1f")) {
-    return {
-      valid: false,
-      error: "Back text cannot contain the Anki field separator (U+001F).",
-      beforeBack: backRaw,
-      afterBack,
-      changed: afterBack !== backRaw,
-    };
-  }
-
-  if (newPrefix.length > PACKAGE_LIMITS.maxBackPrefixChars) {
-    return {
-      valid: false,
-      error: `Back text exceeds the ${PACKAGE_LIMITS.maxBackPrefixChars.toLocaleString()} character limit.`,
-      beforeBack: backRaw,
-      afterBack,
-      changed: afterBack !== backRaw,
-    };
-  }
-
-  for (let i = 0; i < newPrefix.length; i++) {
-    const code = newPrefix.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = newPrefix.charCodeAt(i + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) {
-        return {
-          valid: false,
-          error: "Back text contains an invalid Unicode surrogate.",
-          beforeBack: backRaw,
-          afterBack,
-          changed: afterBack !== backRaw,
-        };
-      }
-      i++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return {
-        valid: false,
-        error: "Back text contains an invalid Unicode surrogate.",
-        beforeBack: backRaw,
-        afterBack,
-        changed: afterBack !== backRaw,
-      };
-    }
-  }
-
-  if (MARKUP_OR_TOPOLOGY_RE.test(newPrefix)) {
-    return {
-      valid: false,
-      error:
-        "Additions of HTML markup (<, >), [sound:...], or template braces ({{, }}) are not allowed.",
-      beforeBack: backRaw,
-      afterBack,
-      changed: afterBack !== backRaw,
-    };
-  }
-
-  if (newPrefix.trim().length === 0 && preservedSuffix.trim().length === 0) {
-    return {
-      valid: false,
-      error: "Back field cannot be blank.",
-      beforeBack: backRaw,
-      afterBack,
-      changed: afterBack !== backRaw,
-    };
-  }
-
-  if (preservedSuffix.length > 0 && newPrefix.trim().length === 0) {
-    return {
-      valid: false,
-      error: "Editable Back prefix cannot be blank.",
-      beforeBack: backRaw,
-      afterBack,
-      changed: afterBack !== backRaw,
-    };
-  }
-
-  return {
-    valid: true,
-    beforeBack: backRaw,
-    afterBack,
-    changed: afterBack !== backRaw,
-  };
+export interface SearchParams {
+  query?: string;
+  deckFilter?: string;
+  notetypeFilter?: string;
+  page?: number;
+  pageSize?: number;
 }
 
-// Anki and ankipack emit one standard Zstd frame per archive member.
-// Check the frame envelope before fzstd allocates its sliding window (RFC 8878).
-function checkZstdFrame(bytes: Uint8Array, maxBytes: number, label: string): number | undefined {
-  const corrupt = () => new EngineError("CORRUPT_PACKAGE", `${label} is not a supported single Zstd frame.`);
-  const tooLarge = () => new EngineError(
-    "EXPANDED_TOO_LARGE",
-    `${label} exceeds its Zstd size or memory limit.`
-  );
-  if (bytes.length < 8) throw corrupt();
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(0, true) !== 0xfd2fb528) throw corrupt();
-
-  const descriptor = bytes[4];
-  const singleSegment = (descriptor & 0x20) !== 0;
-  const hasChecksum = (descriptor & 0x04) !== 0;
-  const sizeFlag = descriptor >> 6;
-  if ((descriptor & 0x0b) !== 0) throw corrupt(); // no reserved bit or dictionary
-
-  const contentSizeLength = sizeFlag === 0 ? Number(singleSegment) : 2 ** sizeFlag;
-  const contentSizeOffset = singleSegment ? 5 : 6;
-  let offset = contentSizeOffset + contentSizeLength;
-  if (offset + 3 > bytes.length) throw corrupt();
-
-  let contentSize: number | undefined;
-  if (contentSizeLength > 0) {
-    contentSize = 0;
-    for (let index = offset - 1; index >= contentSizeOffset; index--) {
-      contentSize = contentSize * 256 + bytes[index];
-    }
-    if (contentSizeLength === 2) contentSize += 256;
-    if (contentSize > maxBytes) throw tooLarge();
-  }
-
-  const windowDescriptor = bytes[5];
-  const windowBase = 2 ** (10 + (windowDescriptor >> 3));
-  const windowSize = singleSegment
-    ? (contentSize ?? 0)
-    : windowBase + (windowBase / 8) * (windowDescriptor & 7);
-  // Tiny files may still use a standard 2 MiB compressor window.
-  if (windowSize > Math.max(maxBytes, 8 * 1024 * 1024)) throw tooLarge();
-
-  const frameEnd = bytes.length - (hasChecksum ? 4 : 0);
-  while (offset + 3 <= frameEnd) {
-    const block = bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16);
-    const kind = (block >> 1) & 3;
-    const size = block >> 3;
-    if (kind === 3 || size > Math.min(128 * 1024, windowSize)) throw corrupt();
-    offset += 3 + (kind === 1 ? 1 : size);
-    if ((block & 1) !== 0 && offset === frameEnd) return contentSize;
-    if ((block & 1) !== 0 || offset > frameEnd) throw corrupt();
-  }
-  throw corrupt();
+export interface SearchResult {
+  totalMatches: number;
+  page: number;
+  pageSize: number;
+  items: NoteListItem[];
 }
 
-/**
- * Streams a Zstd frame through fzstd.Decompress in bounded slices so frames
- * without a declared content size or with uncompressed blocks are still capped.
- */
-export function decompressZstdBounded(
-  compressed: Uint8Array,
-  maxBytes: number,
-  label: string
-): number {
-  const declaredSize = checkZstdFrame(compressed, maxBytes, label);
-  let totalBytes = 0;
-
-  const stream = new Decompress((chunk) => {
-    totalBytes += chunk.byteLength;
-    if (totalBytes > maxBytes) {
-      throw new EngineError(
-        "EXPANDED_TOO_LARGE",
-        `${label} exceeds the ${(maxBytes / (1024 * 1024)).toFixed(1)} MiB decompressed size limit.`
-      );
-    }
-  });
-
-  try {
-    for (let offset = 0; offset < compressed.length; offset += ZSTD_CHUNK_SIZE) {
-      const end = Math.min(offset + ZSTD_CHUNK_SIZE, compressed.length);
-      const isFinal = end >= compressed.length;
-      stream.push(compressed.subarray(offset, end), isFinal);
-    }
-  } catch (err) {
-    if (err instanceof EngineError) throw err;
-    throw new EngineError(
-      "CORRUPT_PACKAGE",
-      `${label} is not valid Zstd data.`,
-      { cause: err }
-    );
-  }
-
-  if (declaredSize !== undefined && totalBytes !== declaredSize) {
-    throw new EngineError("CORRUPT_PACKAGE", `${label} has an inconsistent Zstd content size.`);
-  }
-  return totalBytes;
-}
-
-/**
- * Extracts literal local media references (<img src="..."> and [sound:...])
- * from all note fields and checks availability against the package media map.
- */
 function inspectMediaReferences(
-  fieldsList: string[],
-  mediaNames: Set<string>
+  fieldsList: readonly string[],
+  mediaNames: readonly string[]
 ): MediaRefSummary {
+  const normalizedAvailable = new Set<string>();
+  for (const name of mediaNames) {
+    normalizedAvailable.add(name.normalize("NFC"));
+  }
+
   const referenced = new Set<string>();
-
   for (const field of fieldsList) {
-    IMG_SRC_RE.lastIndex = 0;
-    let imgMatch: RegExpExecArray | null;
-    while ((imgMatch = IMG_SRC_RE.exec(field)) !== null) {
-      const src = (imgMatch[1] ?? imgMatch[2] ?? imgMatch[3] ?? "").trim();
-      if (src && !/^(?:https?:|data:|blob:)/i.test(src)) {
-        referenced.add(src);
-      }
-    }
-
-    SOUND_RE.lastIndex = 0;
-    let soundMatch: RegExpExecArray | null;
-    while ((soundMatch = SOUND_RE.exec(field)) !== null) {
-      const sound = (soundMatch[1] ?? "").trim();
-      if (sound) {
-        referenced.add(sound);
-      }
+    for (const ref of extractFieldMediaRefs(field)) {
+      referenced.add(ref);
     }
   }
 
   const missingNames: string[] = [];
   let availableCount = 0;
   for (const name of referenced) {
-    if (mediaNames.has(name)) {
+    if (normalizedAvailable.has(name)) {
       availableCount++;
     } else {
       missingNames.push(name);
@@ -285,28 +120,6 @@ function inspectMediaReferences(
     missingNames: missingNames.sort(),
   };
 }
-
-function decodePackageMetaVersion(meta: Uint8Array): number | null {
-  // PackageMetadata { Version version = 1; } -> field 1 varint (tag 0x08)
-  if (meta.length < 2 || meta[0] !== 0x08) {
-    return null;
-  }
-  let version = 0;
-  let shift = 0;
-  for (let i = 1; i < meta.length; i++) {
-    const byte = meta[i];
-    version |= (byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) {
-      return i === meta.length - 1 ? version : null;
-    }
-    shift += 7;
-    if (shift > 28) return null;
-  }
-  return null;
-}
-
-type CollectionMember = "collection.anki2" | "collection.anki21" | "collection.anki21b";
-type ArchiveEntries = Record<string, Uint8Array>;
 
 function readApkgEntries(bytes: Uint8Array, fileName: string): ArchiveEntries {
   const baseName = fileName.split(/[/\\]/).pop() ?? fileName;
@@ -332,7 +145,10 @@ function readApkgEntries(bytes: Uint8Array, fileName: string): ArchiveEntries {
     entries = unzipSync(bytes, {
       filter(file) {
         if (!/^(?:meta|media|collection\.anki(?:2|21|21b)|\d+)$/.test(file.name)) {
-          throw new EngineError("CORRUPT_PACKAGE", "Archive has an entry outside the supported Anki layout.");
+          throw new EngineError(
+            "CORRUPT_PACKAGE",
+            "Archive has an entry outside the supported Anki layout."
+          );
         }
         if (names.has(file.name)) {
           throw new EngineError("CORRUPT_PACKAGE", "Archive contains duplicate entry names.");
@@ -358,11 +174,9 @@ function readApkgEntries(bytes: Uint8Array, fileName: string): ArchiveEntries {
     });
   } catch (err) {
     if (err instanceof EngineError) throw err;
-    throw new EngineError(
-      "NOT_A_ZIP",
-      "File is not a valid .apkg ZIP archive.",
-      { cause: err }
-    );
+    throw new EngineError("NOT_A_ZIP", "File is not a valid .apkg ZIP archive.", {
+      cause: err,
+    });
   }
 
   let actualExpandedBytes = 0;
@@ -383,7 +197,9 @@ function collectionMember(entries: ArchiveEntries): CollectionMember {
   const meta = entries.meta;
   const version = meta
     ? decodePackageMetaVersion(meta)
-    : (entries["collection.anki21"] ? 2 : 1);
+    : entries["collection.anki21"]
+      ? 2
+      : 1;
   const members = ["collection.anki2", "collection.anki21", "collection.anki21b"] as const;
   if (version !== 1 && version !== 2 && version !== 3) {
     throw new EngineError("UNSUPPORTED_SCHEMA", "Unsupported or damaged APKG metadata.");
@@ -392,34 +208,62 @@ function collectionMember(entries: ArchiveEntries): CollectionMember {
   if (!entries[member]) {
     throw new EngineError("CORRUPT_PACKAGE", `The package is missing ${member}.`);
   }
-  if ((version !== 3 && entries["collection.anki21b"])
-    || (version !== 2 && entries["collection.anki21"])) {
+  if (
+    (version !== 3 && entries["collection.anki21b"]) ||
+    (version !== 2 && entries["collection.anki21"])
+  ) {
     throw new EngineError("CORRUPT_PACKAGE", "Conflicting collection databases in this package.");
   }
   return member;
 }
 
-function checkModernEntries(entries: ArchiveEntries, mediaKeys: string[]): void {
-  const mediaIndex = entries["media"];
+function memberToFormat(member: CollectionMember): PackageFormat {
+  if (member === "collection.anki21b") return "anki21b";
+  if (member === "collection.anki21") return "anki21";
+  return "anki2";
+}
+
+function checkModernEntriesAndExtractMediaNames(
+  entries: ArchiveEntries,
+  mediaKeys: string[]
+): { rawSqliteBytes: Uint8Array; mediaNames: string[] } {
+  const mediaIndex = entries.media;
   if (!mediaIndex?.byteLength) {
     throw new EngineError("CORRUPT_PACKAGE", "Missing required modern media index.");
   }
-  let totalInnerBytes = decompressZstdBounded(
+
+  const rawSqliteBytes = decompressZstdToBytes(
     entries["collection.anki21b"],
     PACKAGE_LIMITS.maxCollectionBytes,
     "collection.anki21b"
   );
-  totalInnerBytes += decompressZstdBounded(
+  const mediaIndexBytes = decompressZstdToBytes(
     mediaIndex,
     PACKAGE_LIMITS.maxMediaIndexBytes,
     "media index"
   );
+  const decodedEntries = decodeMediaEntries(mediaIndexBytes);
 
-  for (const key of mediaKeys) {
+  if (decodedEntries.length !== mediaKeys.length) {
+    throw new EngineError("CORRUPT_PACKAGE", "Archive media entries do not match their index.");
+  }
+
+  let totalInnerBytes = rawSqliteBytes.byteLength + mediaIndexBytes.byteLength;
+  const availableKeys = new Set(mediaKeys);
+  const usedKeys = new Set<string>();
+  const mediaNames: string[] = [];
+
+  for (let i = 0; i < decodedEntries.length; i++) {
+    const entry = decodedEntries[i];
+    const zipKey = entry.legacyZipFilename || String(i);
+    if (!availableKeys.has(zipKey) || usedKeys.has(zipKey)) {
+      throw new EngineError("CORRUPT_PACKAGE", "Archive media entries do not match their index.");
+    }
+    usedKeys.add(zipKey);
     totalInnerBytes += decompressZstdBounded(
-      entries[key],
+      entries[zipKey],
       PACKAGE_LIMITS.maxMediaFileBytes,
-      `media entry ${key}`
+      `media entry ${zipKey}`
     );
     if (totalInnerBytes > PACKAGE_LIMITS.maxExpandedBytes) {
       throw new EngineError(
@@ -427,42 +271,112 @@ function checkModernEntries(entries: ArchiveEntries, mediaKeys: string[]): void 
         `Total decompressed package size exceeds ${PACKAGE_LIMITS.maxExpandedBytes / (1024 * 1024)} MiB.`
       );
     }
+    mediaNames.push(entry.name);
   }
+
+  return { rawSqliteBytes, mediaNames };
 }
 
-function checkLegacyEntries(
+function checkLegacyEntriesAndExtractMediaNames(
   entries: ArchiveEntries,
   member: CollectionMember,
   mediaKeys: string[]
-): Set<string> {
-  if (entries[member].length > PACKAGE_LIMITS.maxCollectionBytes
-    || (entries.media?.length ?? 0) > PACKAGE_LIMITS.maxMediaIndexBytes
-    || mediaKeys.some((key) => entries[key].length > PACKAGE_LIMITS.maxMediaFileBytes)) {
-    throw new EngineError("EXPANDED_TOO_LARGE", "A legacy collection or media entry exceeds its size limit.");
+): string[] {
+  if (
+    entries[member].length > PACKAGE_LIMITS.maxCollectionBytes ||
+    (entries.media?.length ?? 0) > PACKAGE_LIMITS.maxMediaIndexBytes ||
+    mediaKeys.some((key) => entries[key].length > PACKAGE_LIMITS.maxMediaFileBytes)
+  ) {
+    throw new EngineError(
+      "EXPANDED_TOO_LARGE",
+      "A legacy collection or media entry exceeds its size limit."
+    );
   }
   let index: unknown;
   try {
     const bytes = entries.media;
-    index = bytes?.length ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) : {};
+    index = bytes?.length
+      ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+      : {};
   } catch (cause) {
     throw new EngineError("CORRUPT_PACKAGE", "The legacy media index is damaged.", { cause });
   }
   if (!index || typeof index !== "object" || Array.isArray(index)) {
-    throw new EngineError("CORRUPT_PACKAGE", "The legacy media index must map indexes to filenames.");
+    throw new EngineError(
+      "CORRUPT_PACKAGE",
+      "The legacy media index must map indexes to filenames."
+    );
   }
   const filenames = new Set<string>();
   const indexedFiles = Object.entries(index);
   const available = new Set(mediaKeys);
   for (const [key, filename] of indexedFiles) {
     if (!available.has(key) || typeof filename !== "string" || !filename) {
-      throw new EngineError("CORRUPT_PACKAGE", "The legacy media index has a missing file or invalid name.");
+      throw new EngineError(
+        "CORRUPT_PACKAGE",
+        "The legacy media index has a missing file or invalid name."
+      );
     }
     filenames.add(filename);
   }
   if (indexedFiles.length !== available.size || filenames.size !== available.size) {
     throw new EngineError("CORRUPT_PACKAGE", "Legacy media entries do not match their index.");
   }
-  return filenames;
+  return Array.from(filenames);
+}
+
+function validateRawSqliteSafety(
+  rawSqliteBytes: Uint8Array,
+  expectedVer: 11 | 18,
+  SQL: SqlJsStatic
+): void {
+  let db: InstanceType<SqlJsStatic["Database"]>;
+  try {
+    db = new SQL.Database(rawSqliteBytes);
+  } catch (cause) {
+    throw new EngineError("CORRUPT_PACKAGE", "Collection database is not a valid SQLite file.", {
+      cause,
+    });
+  }
+
+  try {
+    db.run("PRAGMA trusted_schema = OFF");
+
+    const triggerCheck = db.exec(
+      "SELECT 1 FROM sqlite_master WHERE type = 'trigger' LIMIT 1"
+    );
+    if (triggerCheck.length > 0 && triggerCheck[0].values.length > 0) {
+      throw new EngineError(
+        "UNSUPPORTED_SCHEMA",
+        "Package database contains unsupported SQLite triggers."
+      );
+    }
+
+    let colResult: ReturnType<typeof db.exec>;
+    try {
+      colResult = db.exec("SELECT ver FROM col");
+    } catch (cause) {
+      throw new EngineError("CORRUPT_PACKAGE", "Collection database is missing the col table.", {
+        cause,
+      });
+    }
+
+    const ver = colResult[0]?.values[0]?.[0];
+    if (typeof ver !== "number") {
+      throw new EngineError("CORRUPT_PACKAGE", "Collection database has no valid col row.");
+    }
+    if (ver !== expectedVer) {
+      throw new EngineError(
+        "UNSUPPORTED_SCHEMA",
+        `Collection schema version ${ver} does not match expected version ${expectedVer}.`
+      );
+    }
+  } catch (err) {
+    if (err instanceof EngineError) throw err;
+    throw new EngineError("CORRUPT_PACKAGE", "Collection database is damaged.", { cause: err });
+  } finally {
+    db.close();
+  }
 }
 
 export class ApkgSession {
@@ -471,108 +385,816 @@ export class ApkgSession {
   private readonly sourceBytes: Uint8Array;
   private readonly SQL: SqlJsStatic;
   private readonly member: CollectionMember;
+  private readonly format: PackageFormat;
   private readonly inspection: PackageInspection;
+  private readonly noteRecords: InternalNoteRecord[];
+  private readonly noteById: Map<number, InternalNoteRecord>;
 
   private constructor(
     fileName: string,
     sourceBytes: Uint8Array,
     SQL: SqlJsStatic,
     member: CollectionMember,
+    format: PackageFormat,
     collection: Collection,
-    legacyMediaNames: Set<string> | undefined
+    mediaNames: string[]
   ) {
     this.fileName = fileName;
     this.fileSizeBytes = sourceBytes.byteLength;
     this.sourceBytes = sourceBytes;
     this.SQL = SQL;
     this.member = member;
-    this.inspection = this.inspectCollection(collection, legacyMediaNames);
+    this.format = format;
+    this.noteRecords = [];
+    this.noteById = new Map();
+    this.inspection = this.buildIndexAndInspection(collection, mediaNames);
   }
 
-  static open(
-    bytes: Uint8Array,
-    fileName: string,
-    SQL: SqlJsStatic
-  ): ApkgSession {
+  static open(bytes: Uint8Array, fileName: string, SQL: SqlJsStatic): ApkgSession {
     const entries = readApkgEntries(bytes, fileName);
     const member = collectionMember(entries);
+    const format = memberToFormat(member);
     const mediaKeys = Object.keys(entries).filter((key) => /^\d+$/.test(key));
-    let legacyMediaNames: Set<string> | undefined;
-    if (member === "collection.anki21b") {
-      checkModernEntries(entries, mediaKeys);
+
+    let rawSqliteBytes: Uint8Array;
+    let mediaNames: string[];
+
+    if (format === "anki21b") {
+      const checked = checkModernEntriesAndExtractMediaNames(entries, mediaKeys);
+      rawSqliteBytes = checked.rawSqliteBytes;
+      mediaNames = checked.mediaNames;
     } else {
-      legacyMediaNames = checkLegacyEntries(entries, member, mediaKeys);
+      rawSqliteBytes = entries[member];
+      mediaNames = checkLegacyEntriesAndExtractMediaNames(entries, member, mediaKeys);
     }
+
+    validateRawSqliteSafety(rawSqliteBytes, format === "anki21b" ? 18 : 11, SQL);
+
+    // Build a tiny media-free ZIP for Collection.open() so 50 MiB media blobs are never decoded into RAM.
+    const miniEntries: ArchiveEntries = {
+      ...(entries.meta ? { meta: entries.meta } : {}),
+      [member]: entries[member],
+      media:
+        format === "anki21b"
+          ? zstdRawFrame(new Uint8Array(0))
+          : new Uint8Array([0x7b, 0x7d]),
+    };
+    const miniZip = zipSync(miniEntries, { level: 0 });
+    const collection = openCollectionOrThrow(miniZip, SQL);
+
     const immutableCopy = new Uint8Array(bytes);
-    const collection = openCollectionOrThrow(immutableCopy, SQL);
-    if (collection.data.media.length !== mediaKeys.length) {
-      throw new EngineError("CORRUPT_PACKAGE", "Archive media entries do not match their index.");
-    }
-    return new ApkgSession(fileName, immutableCopy, SQL, member, collection, legacyMediaNames);
+    return new ApkgSession(
+      fileName,
+      immutableCopy,
+      SQL,
+      member,
+      format,
+      collection,
+      mediaNames
+    );
   }
 
   inspect(): PackageInspection {
     return this.inspection;
   }
 
-  private inspectCollection(collection: Collection, legacyMediaNames?: Set<string>): PackageInspection {
+  search(params: SearchParams = {}): SearchResult {
+    const query = (params.query ?? "").trim();
+    const deckFilter = params.deckFilter?.trim() || undefined;
+    const notetypeFilter = params.notetypeFilter?.trim() || undefined;
+    const rawPage = params.page ?? 0;
+    const pageSize = Math.max(1, Math.min(200, Math.floor(params.pageSize ?? 50)));
+
+    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+
+    const matched: NoteListItem[] = [];
+    for (const note of this.noteRecords) {
+      if (deckFilter && !note.cards.some((c) => c.deckName === deckFilter) && note.deckName !== deckFilter) {
+        continue;
+      }
+      if (notetypeFilter && note.notetypeName !== notetypeFilter) {
+        continue;
+      }
+      if (tokens.length > 0) {
+        let allMatch = true;
+        for (const token of tokens) {
+          const lower = token.toLowerCase();
+          if (lower.startsWith("tag:") && lower.length > 4) {
+            const tagTarget = lower.slice(4);
+            const hasTag = note.tags.some((t) => {
+              const tl = t.toLowerCase();
+              return tl === tagTarget || tl.startsWith(`${tagTarget}::`);
+            });
+            if (!hasTag) {
+              allMatch = false;
+              break;
+            }
+          } else if (!note.searchCorpus.includes(lower)) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (!allMatch) continue;
+      }
+
+      matched.push({
+        noteId: note.noteId,
+        guid: note.guid,
+        deckName: note.deckName,
+        notetypeId: note.mid,
+        notetypeName: note.notetypeName,
+        eligibility: note.eligibility,
+        ...(note.readonlyReason ? { readonlyReason: note.readonlyReason } : {}),
+        previewFront: note.previewFront,
+        previewBackOrText: note.previewBackOrText,
+        tags: [...note.tags],
+        hasReviewedCard: note.hasReviewedCard,
+      });
+    }
+
+    const totalMatches = matched.length;
+    if (!Number.isFinite(rawPage) || rawPage < 0) {
+      return { totalMatches, page: rawPage, pageSize, items: [] };
+    }
+    const page = Math.floor(rawPage);
+    const start = page * pageSize;
+    if (start >= totalMatches) {
+      return { totalMatches, page, pageSize, items: [] };
+    }
+
+    return {
+      totalMatches,
+      page,
+      pageSize,
+      items: matched.slice(start, start + pageSize),
+    };
+  }
+
+  getNote(noteId: number): NoteDetail {
+    const note = this.noteById.get(noteId);
+    if (!note) {
+      throw new EngineError("INVALID_EDIT", `Note ${noteId} was not found in the collection.`);
+    }
+
+    const fields: NoteFieldDetail[] = note.fields.map((value, index) => {
+      const mediaNames = extractFieldMediaRefs(value);
+      const editable = note.editableFieldIndices.has(index);
+      const locked = note.lockedFieldIndices.has(index);
+      const lockReason = note.lockReasons[index];
+      return {
+        index,
+        name: note.fieldNames[index] ?? `Field ${index + 1}`,
+        value,
+        editable,
+        locked,
+        ...(lockReason ? { lockReason } : {}),
+        hasHtml: /<[^>]+>/.test(value),
+        hasMedia: mediaNames.length > 0,
+        mediaNames,
+      };
+    });
+
+    return {
+      noteId: note.noteId,
+      guid: note.guid,
+      mid: note.mid,
+      notetypeName: note.notetypeName,
+      deckName: note.deckName,
+      tags: [...note.tags],
+      eligibility: note.eligibility,
+      ...(note.readonlyReason ? { readonlyReason: note.readonlyReason } : {}),
+      sortFieldIndex: note.sortFieldIndex,
+      fields,
+      cards: note.cards.map((c) => ({ ...c })),
+      hasReviewedCard: note.hasReviewedCard,
+    };
+  }
+
+  validateBatch(edits: readonly BatchNoteEdit[]): BatchValidationResult {
+    if (edits.length === 0) {
+      return { valid: true, fieldErrors: [], diffs: [] };
+    }
+
+    const fieldErrors: FieldEditError[] = [];
+    const resolvedEdits: {
+      note: InternalNoteRecord;
+      fieldIndex: number;
+      fieldName: string;
+      beforeValue: string;
+      afterValue: string;
+    }[] = [];
+    const seenTargets = new Set<string>();
+    const editedFieldsByNote = new Map<number, Map<number, string>>();
+
+    for (const edit of edits) {
+      const note = Number.isInteger(edit.noteId)
+        ? this.noteById.get(edit.noteId)
+        : undefined;
+      if (!note) {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: edit.fieldIndex,
+          fieldName: edit.fieldName,
+          message: `Note ${edit.noteId} was not found in the collection.`,
+        });
+        continue;
+      }
+
+      let resolvedIdx: number | undefined;
+      if (edit.fieldIndex !== undefined && edit.fieldName !== undefined) {
+        if (
+          !Number.isInteger(edit.fieldIndex) ||
+          edit.fieldIndex < 0 ||
+          edit.fieldIndex >= note.fields.length ||
+          note.fieldNames[edit.fieldIndex] !== edit.fieldName
+        ) {
+          fieldErrors.push({
+            noteId: edit.noteId,
+            fieldIndex: edit.fieldIndex,
+            fieldName: edit.fieldName,
+            message: `Field index ${edit.fieldIndex} does not match field name "${edit.fieldName}".`,
+          });
+          continue;
+        }
+        resolvedIdx = edit.fieldIndex;
+      } else if (edit.fieldIndex !== undefined) {
+        if (
+          !Number.isInteger(edit.fieldIndex) ||
+          edit.fieldIndex < 0 ||
+          edit.fieldIndex >= note.fields.length
+        ) {
+          fieldErrors.push({
+            noteId: edit.noteId,
+            fieldIndex: edit.fieldIndex,
+            message: `Field index ${edit.fieldIndex} is out of range for note ${edit.noteId}.`,
+          });
+          continue;
+        }
+        resolvedIdx = edit.fieldIndex;
+      } else if (edit.fieldName !== undefined) {
+        const idx = note.fieldNames.indexOf(edit.fieldName);
+        if (idx === -1) {
+          fieldErrors.push({
+            noteId: edit.noteId,
+            fieldName: edit.fieldName,
+            message: `Field "${edit.fieldName}" does not exist on note ${edit.noteId}.`,
+          });
+          continue;
+        }
+        resolvedIdx = idx;
+      } else {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          message: "Edit must specify fieldIndex or fieldName.",
+        });
+        continue;
+      }
+
+      const fieldName = note.fieldNames[resolvedIdx] ?? `Field ${resolvedIdx + 1}`;
+      const targetKey = `${edit.noteId}:${resolvedIdx}`;
+      if (seenTargets.has(targetKey)) {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: resolvedIdx,
+          fieldName,
+          message: `Duplicate edit target for note ${edit.noteId} field "${fieldName}".`,
+        });
+        continue;
+      }
+      seenTargets.add(targetKey);
+
+      if (note.eligibility === "readonly") {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: resolvedIdx,
+          fieldName,
+          message: note.readonlyReason ?? "This note is read-only and cannot be edited.",
+        });
+        continue;
+      }
+
+      if (note.lockedFieldIndices.has(resolvedIdx)) {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: resolvedIdx,
+          fieldName,
+          message:
+            note.lockReasons[resolvedIdx] ??
+            `Field "${fieldName}" is locked and cannot be edited.`,
+        });
+        continue;
+      }
+
+      if (!note.editableFieldIndices.has(resolvedIdx)) {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: resolvedIdx,
+          fieldName,
+          message: `Field "${fieldName}" is not editable.`,
+        });
+        continue;
+      }
+
+      if (typeof edit.newValue !== "string") {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: resolvedIdx,
+          fieldName,
+          message: `Field "${fieldName}" value must be a string.`,
+        });
+        continue;
+      }
+
+      const safetyErr = validateFieldStringSafety(edit.newValue, fieldName);
+      if (safetyErr) {
+        fieldErrors.push({
+          noteId: edit.noteId,
+          fieldIndex: resolvedIdx,
+          fieldName,
+          message: safetyErr,
+        });
+        continue;
+      }
+
+      let noteFieldMap = editedFieldsByNote.get(edit.noteId);
+      if (!noteFieldMap) {
+        noteFieldMap = new Map();
+        editedFieldsByNote.set(edit.noteId, noteFieldMap);
+      }
+      noteFieldMap.set(resolvedIdx, edit.newValue);
+      resolvedEdits.push({
+        note,
+        fieldIndex: resolvedIdx,
+        fieldName,
+        beforeValue: note.fields[resolvedIdx] ?? "",
+        afterValue: edit.newValue,
+      });
+    }
+
+    // Note-level / cross-field semantic & topology validation
+    for (const [noteId, fieldMap] of editedFieldsByNote) {
+      const note = this.noteById.get(noteId)!;
+      const afterFields = [...note.fields];
+      for (const [idx, val] of fieldMap) {
+        afterFields[idx] = val;
+      }
+
+      if (
+        note.eligibility === "basic" ||
+        note.eligibility === "basic-reversed" ||
+        note.eligibility === "basic-optional-reversed"
+      ) {
+        if (fieldMap.has(0) && fieldIsEmpty(afterFields[0] ?? "")) {
+          fieldErrors.push({
+            noteId,
+            fieldIndex: 0,
+            fieldName: note.fieldNames[0] ?? "Front",
+            message: `${note.fieldNames[0] ?? "Front"} cannot be blank.`,
+          });
+        }
+        const wantedOrds = expectedBasicCardOrds(note.eligibility, afterFields);
+        const topologyMismatch =
+          wantedOrds.length !== note.cardOrds.length ||
+          wantedOrds.some((ord, idx) => ord !== note.cardOrds[idx]);
+        if (topologyMismatch && fieldMap.has(1)) {
+          fieldErrors.push({
+            noteId,
+            fieldIndex: 1,
+            fieldName: note.fieldNames[1] ?? "Back",
+            message: `${note.fieldNames[1] ?? "Back"} cannot be blank when a reverse card depends on it.`,
+          });
+        }
+      } else if (note.eligibility === "cloze") {
+        if (fieldMap.has(0)) {
+          const clozeRes = validateClozeEdit(
+            note.fields[0] ?? "",
+            afterFields[0] ?? "",
+            note.cardOrds,
+            note.fieldNames[0] ?? "Text"
+          );
+          if (!clozeRes.valid) {
+            fieldErrors.push({
+              noteId,
+              fieldIndex: 0,
+              fieldName: note.fieldNames[0] ?? "Text",
+              message: clozeRes.error ?? "Invalid cloze edit.",
+            });
+          }
+        }
+      }
+    }
+
+    const diffs: NoteDiffSummary[] = resolvedEdits.map((item) => ({
+      noteId: item.note.noteId,
+      guid: item.note.guid,
+      notetypeName: item.note.notetypeName,
+      deckName: item.note.deckName,
+      fieldIndex: item.fieldIndex,
+      fieldName: item.fieldName,
+      beforeValue: item.beforeValue,
+      afterValue: item.afterValue,
+      changed: item.afterValue !== item.beforeValue,
+    }));
+
+    return {
+      valid: fieldErrors.length === 0,
+      fieldErrors,
+      diffs,
+    };
+  }
+
+  async exportNoop(): Promise<ExportResult> {
+    return {
+      bytes: this.sourceBytes.slice(),
+      fileName: buildOutputFileName(this.fileName, "noop"),
+      format: this.format,
+      mode: "noop",
+      editedNoteCount: 0,
+      diffs: [],
+    };
+  }
+
+  async exportBatch(edits: readonly BatchNoteEdit[]): Promise<ExportResult> {
+    if (edits.length === 0) {
+      return this.exportNoop();
+    }
+
+    const validation = this.validateBatch(edits);
+    if (!validation.valid) {
+      throw new BatchEditError(
+        validation.fieldErrors[0]?.message ?? "Batch edit validation failed.",
+        validation.fieldErrors
+      );
+    }
+
+    const changedByNote = new Map<number, Map<number, string>>();
+    for (const diff of validation.diffs) {
+      if (!diff.changed) continue;
+      let map = changedByNote.get(diff.noteId);
+      if (!map) {
+        map = new Map();
+        changedByNote.set(diff.noteId, map);
+      }
+      map.set(diff.fieldIndex, diff.afterValue);
+    }
+
+    if (changedByNote.size === 0) {
+      return {
+        bytes: this.sourceBytes.slice(),
+        fileName: buildOutputFileName(this.fileName, "edited"),
+        format: this.format,
+        mode: "edit",
+        editedNoteCount: 0,
+        diffs: validation.diffs,
+      };
+    }
+
+    const bytes = await this.writeFormatPreservingEdits(changedByNote);
+    return {
+      bytes,
+      fileName: buildOutputFileName(this.fileName, "edited"),
+      format: this.format,
+      mode: "edit",
+      editedNoteCount: changedByNote.size,
+      diffs: validation.diffs,
+    };
+  }
+
+  private async writeFormatPreservingEdits(
+    changedByNote: Map<number, Map<number, string>>
+  ): Promise<Uint8Array> {
+    const entries: ArchiveEntries = unzipSync(this.sourceBytes);
+    const rawDbBytes =
+      this.format === "anki21b"
+        ? decompressZstdToBytes(
+            entries["collection.anki21b"],
+            PACKAGE_LIMITS.maxCollectionBytes,
+            "collection.anki21b"
+          )
+        : entries[this.member];
+
+    const db = new this.SQL.Database(rawDbBytes);
+    let exportedDb: Uint8Array;
+    try {
+      db.run("PRAGMA trusted_schema = OFF");
+
+      const triggers = db.exec(
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' LIMIT 1"
+      );
+      if (triggers.length > 0 && triggers[0].values.length > 0) {
+        throw new EngineError(
+          "UNSUPPORTED_SCHEMA",
+          "Package database contains unsupported SQLite triggers."
+        );
+      }
+
+      const colVer = db.exec("SELECT ver FROM col")[0]?.values[0]?.[0];
+      const expectedVer = this.format === "anki21b" ? 18 : 11;
+      if (colVer !== expectedVer) {
+        throw new EngineError(
+          "UNSUPPORTED_SCHEMA",
+          `Cannot edit collection schema version ${String(colVer)} in place.`
+        );
+      }
+
+      const nowSecs = Math.floor(Date.now() / 1000);
+      const sortedNoteIds = Array.from(changedByNote.keys()).sort((a, b) => a - b);
+
+      // Precompute async SHA-1 checksums outside SQLite transaction
+      const updates: {
+        note: InternalNoteRecord;
+        editedFlds: string;
+        nextSfld: string | null;
+        nextCsum: number | null;
+        nextMod: number;
+      }[] = [];
+
+      for (const noteId of sortedNoteIds) {
+        const note = this.noteById.get(noteId)!;
+        const fieldMap = changedByNote.get(noteId)!;
+        const afterFields = [...note.fields];
+        for (const [idx, val] of fieldMap) {
+          afterFields[idx] = val;
+        }
+        const editedFlds = afterFields.join("\x1f");
+        const sortIdx = note.sortFieldIndex;
+        const sortChanged =
+          (afterFields[sortIdx] ?? "") !== (note.fields[sortIdx] ?? "");
+        const nextSfld = sortChanged
+          ? stripHtmlPreservingMediaFilenames(afterFields[sortIdx] ?? "")
+          : null;
+        const field0Changed = (afterFields[0] ?? "") !== (note.fields[0] ?? "");
+        const nextCsum = field0Changed
+          ? await fieldChecksum(
+              stripHtmlPreservingMediaFilenames(afterFields[0] ?? "")
+            )
+          : null;
+        const nextMod = Math.max(note.mod + 1, nowSecs);
+
+        updates.push({ note, editedFlds, nextSfld, nextCsum, nextMod });
+      }
+
+      db.run("BEGIN");
+      try {
+        for (const u of updates) {
+          db.run(
+            `UPDATE notes
+             SET flds = ?,
+                 sfld = coalesce(?, sfld),
+                 csum = coalesce(?, csum),
+                 mod = max(mod + 1, ?),
+                 usn = -1
+             WHERE id = ? AND guid = ? AND mid = ? AND flds = ?`,
+            [
+              u.editedFlds,
+              u.nextSfld,
+              u.nextCsum,
+              u.nextMod,
+              u.note.noteId,
+              u.note.guid,
+              u.note.mid,
+              u.note.rawFlds,
+            ]
+          );
+          if (db.getRowsModified() !== 1) {
+            throw new EngineError(
+              "INVALID_EDIT",
+              `Note ${u.note.noteId} no longer matches the source record.`
+            );
+          }
+        }
+        db.run("COMMIT");
+      } catch (err) {
+        try {
+          db.run("ROLLBACK");
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
+
+      exportedDb = new Uint8Array(db.export());
+    } finally {
+      db.close();
+    }
+
+    if (this.format === "anki21b") {
+      entries["collection.anki21b"] = zstdRawFrame(exportedDb);
+      const zipInput: Record<string, [Uint8Array, { level: 0 | 6 }]> = {};
+      for (const [key, val] of Object.entries(entries)) {
+        const level: 0 | 6 = /^\d+$/.test(key) || key === "meta" ? 0 : 6;
+        zipInput[key] = [val, { level }];
+      }
+      return zipSync(zipInput);
+    }
+
+    entries[this.member] = exportedDb;
+    return zipSync(entries);
+  }
+
+  private buildIndexAndInspection(
+    collection: Collection,
+    mediaNames: string[]
+  ): PackageInspection {
     const data = collection.data;
     const deckNames = collection.deckNames();
     const deckById = new Map(
       data.decks.map((d) => [d.id, d.name.replace(/\x1f/g, "::")])
     );
 
-    const cardsByNoteId = new Map<number, typeof data.cards>();
-    for (const card of data.cards) {
-      const list = cardsByNoteId.get(card.nid) ?? [];
-      list.push(card);
-      cardsByNoteId.set(card.nid, list);
+    const fieldsByNtid = new Map<number, { ord: number; name: string }[]>();
+    for (const f of data.fields) {
+      let list = fieldsByNtid.get(f.ntid);
+      if (!list) {
+        list = [];
+        fieldsByNtid.set(f.ntid, list);
+      }
+      list.push({ ord: f.ord, name: f.name });
     }
 
-    const mediaNames = legacyMediaNames ?? new Set(data.media.map((m) => m.name));
-    const allFields: string[] = [];
-    const basicNotes: BasicNoteSummary[] = [];
-    let unsupportedNoteCount = 0;
+    const templatesByNtid = new Map<
+      number,
+      { ord: number; name: string; config: Uint8Array }[]
+    >();
+    for (const t of data.templates) {
+      let list = templatesByNtid.get(t.ntid);
+      if (!list) {
+        list = [];
+        templatesByNtid.set(t.ntid, list);
+      }
+      list.push({ ord: t.ord, name: t.name, config: t.config });
+    }
 
-    for (const note of collection.notes()) {
-      for (const f of note.fields) {
+    const ntClassificationById = new Map<number, NotetypeClassification>();
+    for (const nt of data.notetypes) {
+      const cls = classifyNotetype(
+        nt.id,
+        nt.name,
+        nt.config,
+        fieldsByNtid.get(nt.id) ?? [],
+        templatesByNtid.get(nt.id) ?? []
+      );
+      ntClassificationById.set(nt.id, cls);
+    }
+
+    const cardsByNoteId = new Map<number, typeof data.cards>();
+    for (const card of data.cards) {
+      let list = cardsByNoteId.get(card.nid);
+      if (!list) {
+        list = [];
+        cardsByNoteId.set(card.nid, list);
+      }
+      list.push(card);
+    }
+
+    const deckNoteIds = new Map<number, Set<number>>();
+    const deckCardCounts = new Map<number, number>();
+    for (const card of data.cards) {
+      deckCardCounts.set(card.did, (deckCardCounts.get(card.did) ?? 0) + 1);
+      let nSet = deckNoteIds.get(card.did);
+      if (!nSet) {
+        nSet = new Set();
+        deckNoteIds.set(card.did, nSet);
+      }
+      nSet.add(card.nid);
+    }
+
+    const ntNoteCounts = new Map<number, number>();
+    const ntCardCounts = new Map<number, number>();
+    const allFields: string[] = [];
+    let editableNoteCount = 0;
+    let readonlyNoteCount = 0;
+
+    for (const row of data.notes) {
+      const fields = row.flds.split("\x1f");
+      for (const f of fields) {
         allFields.push(f);
       }
 
-      const noteCards = cardsByNoteId.get(note.id) ?? [];
-      const isCanonicalBasic =
-        note.notetypeName.toLowerCase() === "basic" &&
-        note.fieldNames.length === 2 &&
-        note.fieldNames[0] === "Front" &&
-        note.fieldNames[1] === "Back" &&
-        noteCards.length === 1 &&
-        noteCards[0].ord === 0;
+      const rawCards = [...(cardsByNoteId.get(row.id) ?? [])].sort(
+        (a, b) => a.ord - b.ord
+      );
+      const cardOrds = rawCards.map((c) => c.ord);
+      const cards: NoteCardSummary[] = rawCards.map((c) => ({
+        id: c.id,
+        ord: c.ord,
+        did: c.did,
+        deckName: deckById.get(c.did) ?? "Default",
+        type: c.type,
+        queue: c.queue,
+        reps: c.reps,
+        lapses: c.lapses,
+        ivl: c.ivl,
+        hasReviewed: c.type !== 0 || c.reps > 0,
+      }));
+      const hasReviewedCard = cards.some((c) => c.hasReviewed);
+      const deckName = cards[0]?.deckName ?? deckNames[0] ?? "Default";
+      const tags = row.tags.trim() ? row.tags.trim().split(/\s+/) : [];
 
-      if (!isCanonicalBasic) {
-        unsupportedNoteCount++;
-        continue;
+      ntNoteCounts.set(row.mid, (ntNoteCounts.get(row.mid) ?? 0) + 1);
+      ntCardCounts.set(row.mid, (ntCardCounts.get(row.mid) ?? 0) + cards.length);
+
+      const ntCls = ntClassificationById.get(row.mid);
+      let eligibility: NoteEligibility = "readonly";
+      let readonlyReason: string | undefined;
+      let editableFieldIndices = new Set<number>();
+      let lockedFieldIndices = new Set<number>();
+      let lockReasons: Record<number, string> = {};
+      let sortFieldIndex = 0;
+      let notetypeName = `Notetype ${row.mid}`;
+      let fieldNames = fields.map((_, i) => `Field ${i + 1}`);
+
+      if (!ntCls) {
+        readonlyReason = "Note references an unknown note type.";
+      } else {
+        notetypeName = ntCls.name;
+        fieldNames = ntCls.fieldNames;
+        sortFieldIndex =
+          ntCls.sortFieldIdx >= 0 && ntCls.sortFieldIdx < fields.length
+            ? ntCls.sortFieldIdx
+            : 0;
+        const evalRes = evaluateNoteEligibility(ntCls, fields, cardOrds);
+        eligibility = evalRes.eligibility;
+        readonlyReason = evalRes.readonlyReason;
+        editableFieldIndices = new Set(evalRes.editableFieldIndices);
+        lockedFieldIndices = new Set(evalRes.lockedFieldIndices);
+        lockReasons = evalRes.lockReasons;
       }
 
-      const firstCard = noteCards[0];
-      const deckName = deckById.get(firstCard.did) ?? "Default";
-      const hasReviewedCard = firstCard.type !== 0 || firstCard.reps > 0;
+      if (eligibility === "readonly") {
+        readonlyNoteCount++;
+      } else {
+        editableNoteCount++;
+      }
 
-      const frontText = note.field("Front");
-      const backRaw = note.field("Back");
-      const { editablePrefix, preservedSuffix } = splitBackField(backRaw);
+      const strippedFields = fields.map((f) =>
+        stripHtmlPreservingMediaFilenames(f).replace(/\s+/g, " ").trim()
+      );
+      const previewFront = strippedFields[0] || fields[0] || "";
+      const previewBackOrText =
+        eligibility === "cloze"
+          ? strippedFields[1] || fields[0] || ""
+          : strippedFields[1] || fields[1] || strippedFields[0] || "";
 
-      basicNotes.push({
-        id: note.id,
-        guid: note.guid,
+      const searchCorpus = [
+        ...fields,
+        ...strippedFields,
+        tags.join(" "),
+        notetypeName,
         deckName,
-        frontText,
-        backRaw,
-        backEditablePrefix: editablePrefix,
-        backPreservedSuffix: preservedSuffix,
-        tags: note.tags,
+      ]
+        .join("\n")
+        .toLowerCase();
+
+      const record: InternalNoteRecord = {
+        noteId: row.id,
+        guid: row.guid,
+        mid: row.mid,
+        mod: row.mod,
+        usn: row.usn,
+        tags,
+        fields,
+        rawFlds: row.flds,
+        deckName,
+        notetypeName,
+        sortFieldIndex,
+        eligibility,
+        readonlyReason,
+        editableFieldIndices,
+        lockedFieldIndices,
+        lockReasons,
+        fieldNames,
+        cards,
+        cardOrds,
         hasReviewedCard,
-      });
+        previewFront,
+        previewBackOrText,
+        searchCorpus,
+      };
+      this.noteRecords.push(record);
+      this.noteById.set(record.noteId, record);
     }
+
+    const decks: DeckSummary[] = data.decks.map((d) => ({
+      id: d.id,
+      name: d.name.replace(/\x1f/g, "::"),
+      noteCount: deckNoteIds.get(d.id)?.size ?? 0,
+      cardCount: deckCardCounts.get(d.id) ?? 0,
+    }));
+
+    const notetypes: NotetypeSummary[] = data.notetypes.map((nt) => {
+      const cls = ntClassificationById.get(nt.id)!;
+      return {
+        id: nt.id,
+        name: nt.name,
+        kind: cls.kind,
+        eligibility: cls.eligibility,
+        ...(cls.readonlyReason ? { readonlyReason: cls.readonlyReason } : {}),
+        fieldNames: [...cls.fieldNames],
+        noteCount: ntNoteCounts.get(nt.id) ?? 0,
+        cardCount: ntCardCounts.get(nt.id) ?? 0,
+      };
+    });
 
     const mediaRefs = inspectMediaReferences(allFields, mediaNames);
     const hasScheduling =
@@ -580,179 +1202,24 @@ export class ApkgSession {
       data.cards.some((c) => c.type !== 0 || c.reps > 0);
 
     return {
+      format: this.format,
       fileName: this.fileName,
       fileSizeBytes: this.fileSizeBytes,
-      format: this.member === "collection.anki21b" ? "modern" : "legacy",
+      decks,
       deckCount: deckNames.length,
       deckNames,
+      notetypes,
       noteCount: data.notes.length,
       cardCount: data.cards.length,
       revlogCount: data.revlog.length,
       hasScheduling,
       presetNames: data.deckConfig.map((dc) => dc.name),
-      mediaFileCount: data.media.length,
+      mediaFileCount: mediaNames.length,
       mediaRefs,
-      basicNotes,
-      unsupportedNoteCount,
+      missingMediaNames: [...mediaRefs.missingNames],
+      editableNoteCount,
+      readonlyNoteCount,
     };
-  }
-
-  async exportNoop(): Promise<ExportResult> {
-    const bytes = this.member === "collection.anki21b"
-      ? await openCollectionOrThrow(this.sourceBytes, this.SQL).toUint8Array(this.SQL)
-      : this.sourceBytes.slice();
-    return {
-      bytes,
-      fileName: buildOutputFileName(this.fileName, "noop"),
-      mode: "noop",
-    };
-  }
-
-  async exportWithBackEdit(
-    noteId: number,
-    newPrefix: string
-  ): Promise<ExportResult> {
-    const collection = openCollectionOrThrow(this.sourceBytes, this.SQL);
-    const note = collection.note(noteId);
-    if (!note) {
-      throw new EngineError(
-        "INVALID_EDIT",
-        `Note ${noteId} was not found in the collection.`
-      );
-    }
-
-    const preCards = collection.data.cards
-      .filter((c) => c.nid === noteId)
-      .map((c) => ({ id: c.id, ord: c.ord, nid: c.nid }));
-
-    const isCanonicalBasic =
-      note.notetypeName.toLowerCase() === "basic" &&
-      note.fieldNames.length === 2 &&
-      note.fieldNames[0] === "Front" &&
-      note.fieldNames[1] === "Back" &&
-      preCards.length === 1 &&
-      preCards[0].ord === 0;
-
-    if (!isCanonicalBasic) {
-      throw new EngineError(
-        "INVALID_EDIT",
-        `Note is not an editable single-card Basic note (notetype: "${note.notetypeName}", cards: ${preCards.length}).`
-      );
-    }
-
-    const beforeBack = note.field("Back");
-    const validation = validateBackPrefixEdit(beforeBack, newPrefix);
-    if (!validation.valid) {
-      throw new EngineError(
-        "INVALID_EDIT",
-        validation.error ?? "Invalid Back field edit."
-      );
-    }
-
-    const row = collection.data.notes.find((item) => item.id === noteId)!;
-    const originalFields = row.flds;
-    const originalMod = row.mod;
-    await note.setField("Back", validation.afterBack);
-    if (validation.changed && row.mod <= originalMod) {
-      row.mod = originalMod + 1;
-    }
-
-    const postCards = collection.data.cards
-      .filter((c) => c.nid === noteId)
-      .map((c) => ({ id: c.id, ord: c.ord, nid: c.nid }));
-
-    if (
-      postCards.length !== preCards.length ||
-      postCards[0].id !== preCards[0].id ||
-      postCards[0].ord !== preCards[0].ord ||
-      postCards[0].nid !== preCards[0].nid
-    ) {
-      throw new EngineError(
-        "INVALID_EDIT",
-        "Edit rejected because it altered card topology."
-      );
-    }
-
-    let bytes: Uint8Array;
-    if (this.member === "collection.anki21b") {
-      bytes = await collection.toUint8Array(this.SQL);
-    } else if (!validation.changed) {
-      bytes = this.sourceBytes.slice();
-    } else {
-      const [front, back, ...extra] = originalFields.split("\x1f");
-      const editedFields = `${front}\x1f${validation.afterBack}`;
-      if (extra.length || back !== beforeBack || row.flds !== editedFields) {
-        throw new EngineError("INVALID_EDIT", "This edit would change more than the selected Back field.");
-      }
-      bytes = this.writeLegacyEdit(
-        noteId,
-        note.guid,
-        row.mid,
-        originalFields,
-        editedFields,
-        row.sfld,
-        row.mod
-      );
-    }
-
-    return {
-      bytes,
-      fileName: buildOutputFileName(this.fileName, "edited"),
-      mode: "edit",
-      editedNoteId: noteId,
-      beforeBack,
-      afterBack: validation.afterBack,
-    };
-  }
-
-  private writeLegacyEdit(
-    noteId: number,
-    guid: string,
-    mid: number,
-    originalFields: string,
-    editedFields: string,
-    editedSortField: string | number,
-    modified: number
-  ): Uint8Array {
-    // ankipack reads a converted view of legacy decks. Save the edit to the
-    // original SQLite database so its scheduler, schema, and media stay intact.
-    const entries = unzipSync(this.sourceBytes);
-    const database = new this.SQL.Database(entries[this.member]);
-    try {
-      database.run("PRAGMA trusted_schema = OFF");
-      const colRow = database.exec("SELECT ver, models FROM col")[0]?.values[0];
-      const schema = colRow?.[0];
-      const modelsJson = colRow?.[1];
-      const triggers = database.exec("SELECT 1 FROM sqlite_master WHERE type = 'trigger' LIMIT 1");
-      if (schema !== 11 || triggers.length > 0 || typeof modelsJson !== "string") {
-        throw new EngineError("UNSUPPORTED_SCHEMA", "This legacy collection cannot be edited in place.");
-      }
-      let models: Record<string, { sortf?: unknown }>;
-      try {
-        models = JSON.parse(modelsJson) as Record<string, { sortf?: unknown }>;
-      } catch (cause) {
-        throw new EngineError("CORRUPT_PACKAGE", "The legacy collection note types are damaged.", { cause });
-      }
-      const sortFieldIndex = models?.[String(mid)]?.sortf;
-      if (sortFieldIndex !== 0 && sortFieldIndex !== 1) {
-        throw new EngineError("UNSUPPORTED_SCHEMA", "This legacy note type sort field is not supported for in-place editing.");
-      }
-      // Preserve original sfld and csum when sorting by Front (sortf === 0).
-      // Only update sfld to the changed Back sort value when sorting by Back (sortf === 1).
-      const nextSortField = sortFieldIndex === 1 ? editedSortField : null;
-      database.run(
-        `UPDATE notes SET flds = ?, sfld = coalesce(?, sfld), mod = max(mod + 1, ?), usn = -1
-         WHERE id = ? AND guid = ? AND mid = ? AND flds = ?`,
-        [editedFields, nextSortField, modified, noteId, guid, mid, originalFields]
-      );
-      if (database.getRowsModified() !== 1) {
-        throw new EngineError("INVALID_EDIT", "The selected note no longer matches the original record.");
-      }
-      entries[this.member] = new Uint8Array(database.export());
-    } finally {
-      database.close();
-    }
-    return zipSync(entries);
   }
 }
 

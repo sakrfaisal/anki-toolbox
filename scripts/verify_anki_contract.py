@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Verify APKG contract & 3-profile official Anki 26.9.4 import behavior."""
+"""Verify APKG contract & 3-profile official Anki 26.9.4 import behavior across all formats."""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import io
+import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import zipfile
 from contextlib import closing
@@ -20,7 +24,7 @@ from anki.import_export_pb2 import (
     MediaEntries,
 )
 
-TABLE_ORDER_BY = {
+SCHEMA_18_TABLES = {
     "col": "id",
     "notes": "id",
     "cards": "id",
@@ -35,19 +39,36 @@ TABLE_ORDER_BY = {
     "decks": "id",
 }
 
+SCHEMA_11_TABLES = {
+    "col": "id",
+    "notes": "id",
+    "cards": "id",
+    "revlog": "id",
+    "graves": "oid, type",
+}
+
 
 def zstd_decompress(dctx: zstd.ZstdDecompressor, data: bytes) -> bytes:
     with dctx.stream_reader(io.BytesIO(data)) as reader:
         return reader.read()
 
 
-def read_apkg_raw(apkg_path: Path, work_dir: Path) -> dict:
+def read_apkg_raw(apkg_path: Path, fmt: str, work_dir: Path) -> dict:
     with zipfile.ZipFile(apkg_path, "r") as zf:
         members = {info.filename: zf.read(info.filename) for info in zf.infolist()}
 
     dctx = zstd.ZstdDecompressor()
-    db_bytes = zstd_decompress(dctx, members["collection.anki21b"])
-    db_path = work_dir / f"{apkg_path.stem}.sqlite"
+    if fmt == "anki21b":
+        db_bytes = zstd_decompress(dctx, members["collection.anki21b"])
+        table_map = SCHEMA_18_TABLES
+    elif fmt == "anki21":
+        db_bytes = members["collection.anki21"]
+        table_map = SCHEMA_11_TABLES
+    else:
+        db_bytes = members["collection.anki2"]
+        table_map = SCHEMA_11_TABLES
+
+    db_path = work_dir / f"{apkg_path.stem}-{fmt}.sqlite"
     db_path.write_bytes(db_bytes)
 
     conn = sqlite3.connect(str(db_path))
@@ -56,87 +77,37 @@ def read_apkg_raw(apkg_path: Path, work_dir: Path) -> dict:
         lambda a, b: (a.lower() > b.lower()) - (a.lower() < b.lower()),
     )
     try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchall()
+        assert integrity == [("ok",)], f"{apkg_path.name}: integrity_check failed: {integrity}"
+
         tables = {}
-        for tbl, order_col in TABLE_ORDER_BY.items():
+        for tbl, order_col in table_map.items():
             tables[tbl] = conn.execute(
                 f"SELECT * FROM {tbl} ORDER BY {order_col}"
             ).fetchall()
+        schema = conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").fetchall()
     finally:
         conn.close()
 
     media = {}
-    media_proto = MediaEntries()
-    media_proto.ParseFromString(zstd_decompress(dctx, members["media"]))
-    for idx, entry in enumerate(media_proto.entries):
-        raw = zstd_decompress(dctx, members[str(idx)])
-        media[entry.name] = hashlib.sha256(raw).hexdigest()
+    if fmt == "anki21b":
+        media_proto = MediaEntries()
+        media_proto.ParseFromString(zstd_decompress(dctx, members["media"]))
+        for idx, entry in enumerate(media_proto.entries):
+            raw = zstd_decompress(dctx, members[str(idx)])
+            media[entry.name] = hashlib.sha256(raw).hexdigest()
+    else:
+        media_map = json.loads(members["media"].decode("utf-8")) if members.get("media") else {}
+        for key, name in media_map.items():
+            media[name] = hashlib.sha256(members[key]).hexdigest()
 
-    return {"tables": tables, "media": media}
-
-
-def verify_legacy_contracts(root: Path, work_dir: Path) -> None:
-    fixtures = (
-        ("legacy-v11.apkg", "collection.anki21"),
-        ("legacy-anki21.apkg", "collection.anki21"),
-        ("legacy-anki2.apkg", "collection.anki2"),
-    )
-    options = ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True)
-    for name, db_member in fixtures:
-        original = root / "fixtures" / name
-        edited = root / ".tmp-test" / f"edited-{name}"
-        case = work_dir / original.stem
-        case.mkdir()
-        stored = []
-        for package in (original, edited):
-            with zipfile.ZipFile(package) as archive:
-                database_path = case / f"{package.stem}.sqlite"
-                database_path.write_bytes(archive.read(db_member))
-            with closing(sqlite3.connect(database_path)) as database:
-                tables = ("col", "notes", "cards", "revlog", "graves")
-                rows = {
-                    table: database.execute(
-                        f"SELECT * FROM {table} ORDER BY {TABLE_ORDER_BY[table]}"
-                    ).fetchall()
-                    for table in tables
-                }
-                rows["schema"] = database.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall()
-                stored.append(rows)
-
-        before, after = stored
-        for table in before:
-            if table != "notes":
-                assert before[table] == after[table], f"{name} changed {table}"
-        changes = [(a, b) for a, b in zip(before["notes"], after["notes"], strict=True) if a != b]
-        assert len(changes) == 1, name
-        old, new = changes[0]
-        assert old[:3] == new[:3] and old[5] == new[5] and old[7:] == new[7:], name
-        assert new[3] > old[3] and new[4] == -1, name
-        assert new[6] == old[6].replace("to drink", "to sip", 1), name
-
-        original_profile = case / "original"
-        edited_profile = case / "edited"
-        original_profile.mkdir()
-        edited_profile.mkdir()
-        with (
-            closing(Collection(str(original_profile / "collection.anki2"))) as initial,
-            closing(Collection(str(edited_profile / "collection.anki2"))) as modified,
-        ):
-            for profile, package in ((initial, original), (modified, edited)):
-                profile.import_anki_package(
-                    ImportAnkiPackageRequest(package_path=str(package), options=options)
-                )
-            first = snapshot_anki_profile(initial)
-            second = snapshot_anki_profile(modified)
-            assert {**first, "notes": second["notes"]} == second, name
-            assert len(second["cards"]) == 4 and len(second["revlog"]) == 2, name
-            assert len(second["media"]) == 2, name
-            assert second["notes"][new[0]]["flds"] == new[6], name
-
-            initial.import_anki_package(
-                ImportAnkiPackageRequest(package_path=str(edited), options=options)
-            )
-            assert snapshot_anki_profile(initial) == second, f"{name} re-import diverged"
-        print(f"{name}: layout, SQLite records, media, Anki import and re-import passed")
+    return {
+        "tables": tables,
+        "schema": schema,
+        "media": media,
+        "members": set(members.keys()),
+        "stub": members.get("collection.anki2") if fmt == "anki21b" else None,
+    }
 
 
 def snapshot_anki_profile(col: Collection) -> dict:
@@ -174,169 +145,215 @@ def snapshot_anki_profile(col: Collection) -> dict:
     return {"notes": notes, "cards": cards, "revlog": revlog, "media": media}
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parent.parent
-    orig_apkg = root / "fixtures" / "modern-fsrs.apkg"
-    noop_apkg = root / ".tmp-test" / "noop-fsrs.apkg"
-    edit_apkg = root / ".tmp-test" / "edited-fsrs.apkg"
+def verify_m1_format_entry(entry: dict, work_dir: Path) -> None:
+    fixture_name = entry["fixtureName"]
+    fmt = entry["format"]
+    orig_apkg = Path(entry["origPath"])
+    edited_apkg = Path(entry["editedPath"])
+    noop_apkg = Path(entry["noopPath"])
+    edited_ids = set(entry["editedNoteIds"])
 
-    with tempfile.TemporaryDirectory(prefix="anki-verify-") as tmp:
-        tmp_path = Path(tmp)
-        verify_legacy_contracts(root, tmp_path)
-        r1_dir = tmp_path / "r1"
-        r2_dir = tmp_path / "r2"
-        r3_dir = tmp_path / "r3"
-        r1_dir.mkdir()
-        r2_dir.mkdir()
-        r3_dir.mkdir()
+    case_dir = work_dir / f"m1-{orig_apkg.stem}"
+    case_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Independent package-level SQLite/Zstd/Media contract checks
-        orig_raw = read_apkg_raw(orig_apkg, r1_dir)
-        noop_raw = read_apkg_raw(noop_apkg, r2_dir)
-        edit_raw = read_apkg_raw(edit_apkg, r3_dir)
+    for sub in ("orig-raw", "noop-raw", "edit-raw"):
+        (case_dir / sub).mkdir(exist_ok=True)
+    orig_raw = read_apkg_raw(orig_apkg, fmt, case_dir / "orig-raw")
+    noop_raw = read_apkg_raw(noop_apkg, fmt, case_dir / "noop-raw")
+    edit_raw = read_apkg_raw(edited_apkg, fmt, case_dir / "edit-raw")
 
-        assert orig_raw["media"] == noop_raw["media"] == edit_raw["media"], (
-            "Media digests/filenames must be identical"
+    assert orig_raw["media"] == noop_raw["media"] == edit_raw["media"], (
+        f"{fixture_name}: media digests/names diverged"
+    )
+    assert orig_raw["schema"] == noop_raw["schema"] == edit_raw["schema"], (
+        f"{fixture_name}: SQLite schema DDL diverged"
+    )
+    if fmt == "anki21b":
+        assert orig_raw["stub"] is not None and orig_raw["stub"] == edit_raw["stub"], (
+            f"{fixture_name}: collection.anki2 stub missing or altered"
         )
-        for tbl in TABLE_ORDER_BY:
-            if tbl == "notes":
-                continue
-            assert orig_raw["tables"][tbl] == noop_raw["tables"][tbl], (
-                f"No-op changed table {tbl}"
-            )
+        unicase_count = sum(
+            1 for _, _, sql in edit_raw["schema"] if sql and "collate unicase" in sql.lower()
+        )
+        assert unicase_count == 6, f"{fixture_name}: expected 6 COLLATE unicase objects, got {unicase_count}"
+
+    for tbl in orig_raw["tables"]:
+        assert orig_raw["tables"][tbl] == noop_raw["tables"][tbl], (
+            f"{fixture_name}: no-op changed table {tbl}"
+        )
+        if tbl != "notes":
             assert orig_raw["tables"][tbl] == edit_raw["tables"][tbl], (
-                f"Edit changed table {tbl}"
+                f"{fixture_name}: edit changed table {tbl}"
             )
-        assert orig_raw["tables"]["notes"] == noop_raw["tables"]["notes"], (
-            "No-op changed notes table"
+
+    orig_notes = {row[0]: row for row in orig_raw["tables"]["notes"]}
+    edit_notes = {row[0]: row for row in edit_raw["tables"]["notes"]}
+    assert set(orig_notes.keys()) == set(edit_notes.keys())
+    changed_ids = {nid for nid in orig_notes if orig_notes[nid] != edit_notes[nid]}
+    assert changed_ids == edited_ids, (
+        f"{fixture_name}: expected changed notes {sorted(edited_ids)}, got {sorted(changed_ids)}"
+    )
+    for nid in changed_ids:
+        old, new = orig_notes[nid], edit_notes[nid]
+        assert old[:3] == new[:3] and old[5] == new[5] and old[9:] == new[9:]
+        assert new[3] > old[3] and new[4] == -1
+
+    # 3-Profile Official Anki 26.9.4 Import Check
+    opts_clean = ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True)
+    p1_dir = case_dir / "p1"
+    p2_dir = case_dir / "p2"
+    p3_dir = case_dir / "p3"
+    p1_dir.mkdir()
+    p2_dir.mkdir()
+    p3_dir.mkdir()
+
+    with (
+        closing(Collection(str(p1_dir / "collection.anki2"))) as c1,
+        closing(Collection(str(p2_dir / "collection.anki2"))) as c2,
+    ):
+        c1.import_anki_package(ImportAnkiPackageRequest(package_path=str(orig_apkg), options=opts_clean))
+        c2.import_anki_package(ImportAnkiPackageRequest(package_path=str(edited_apkg), options=opts_clean))
+
+        s1 = snapshot_anki_profile(c1)
+        s2 = snapshot_anki_profile(c2)
+        assert s1["cards"] == s2["cards"], f"{fixture_name}: cards/scheduling diverged"
+        assert s1["revlog"] == s2["revlog"], f"{fixture_name}: revlog diverged"
+        assert s1["media"] == s2["media"], f"{fixture_name}: media diverged"
+        changed_profile_ids = {nid for nid in s1["notes"] if s1["notes"][nid] != s2["notes"][nid]}
+        assert changed_profile_ids == edited_ids, (
+            f"{fixture_name}: profile changed notes {sorted(changed_profile_ids)} != {sorted(edited_ids)}"
         )
 
-        # Deterministic keyed comparison of notes table
-        orig_notes = {row[0]: row for row in orig_raw["tables"]["notes"]}
-        edit_notes = {row[0]: row for row in edit_raw["tables"]["notes"]}
-        assert set(orig_notes.keys()) == set(edit_notes.keys()), (
-            "Note ID set must be preserved"
+    with closing(Collection(str(p3_dir / "collection.anki2"))) as c3:
+        c3.import_anki_package(ImportAnkiPackageRequest(package_path=str(orig_apkg), options=opts_clean))
+        before_cards = len(c3.db.list("SELECT id FROM cards"))
+        before_revlog = len(c3.db.list("SELECT id FROM revlog"))
+
+        first_did = c3.db.scalar("SELECT did FROM cards WHERE queue >= 0 ORDER BY id LIMIT 1")
+        assert first_did is not None, f"{fixture_name}: no active cards in Profile 3"
+        c3.decks.select(first_did)
+        queued = c3.sched.get_queued_cards(fetch_limit=10)
+        assert len(queued.cards) > 0, f"{fixture_name}: expected queued card in Profile 3"
+        local_card = c3.get_card(queued.cards[0].card.id)
+        local_card.start_timer()
+        c3.sched.answer_card(
+            c3.sched.build_answer(card=local_card, states=queued.cards[0].states, rating=3)
+        )
+        mid_revlog = len(c3.db.list("SELECT id FROM revlog"))
+        assert mid_revlog == before_revlog + 1
+
+        c3.import_anki_package(
+            ImportAnkiPackageRequest(
+                package_path=str(edited_apkg),
+                options=ImportAnkiPackageOptions(
+                    update_notes=IMPORT_ANKI_PACKAGE_UPDATE_CONDITION_IF_NEWER,
+                    with_scheduling=False,
+                    with_deck_configs=False,
+                ),
+            )
+        )
+        assert len(c3.db.list("SELECT id FROM cards")) == before_cards, (
+            f"{fixture_name}: Profile 3 re-import created duplicate cards"
+        )
+        assert len(c3.db.list("SELECT id FROM revlog")) == mid_revlog, (
+            f"{fixture_name}: Profile 3 re-import lost newer local review"
+        )
+        all_flds = c3.db.list("SELECT flds FROM notes")
+        assert any(entry["expectedBasicFront"] in f for f in all_flds), (
+            f"{fixture_name}: Profile 3 did not update Basic Front"
+        )
+        assert any(entry["expectedClozeStdText"] in f for f in all_flds), (
+            f"{fixture_name}: Profile 3 did not update Cloze Text"
         )
 
-        changed_ids = [
-            nid for nid in sorted(orig_notes) if orig_notes[nid] != edit_notes[nid]
-        ]
-        assert len(changed_ids) == 1, f"Expected 1 changed note, got {changed_ids}"
-        target_nid = changed_ids[0]
-        before_n = orig_notes[target_nid]
-        after_n = edit_notes[target_nid]
-        # (id, guid, mid, mod, usn, tags, flds, sfld, csum, flags, data)
-        assert before_n[0] == after_n[0], "Note id must be preserved"
-        assert before_n[1] == after_n[1], "Note guid must be preserved"
-        assert before_n[2] == after_n[2], "Note mid must be preserved"
-        assert before_n[5] == after_n[5], "Note tags must be preserved"
-        assert before_n[6] == '飲む\x1fto drink <span class="pos">(ichidan/godan verb)</span>'
-        assert after_n[6] == '飲む\x1fto sip <span class="pos">(ichidan/godan verb)</span>'
-        assert after_n[4] == -1, "Edited note usn must be -1"
+    print(f"{fixture_name} ({fmt}): SQLite integrity, media SHA-256, and 3-profile Anki 26.9.4 import passed")
 
-        # 2. Clean 2-profile comparison in official Anki 26.9.4
-        p1_dir = tmp_path / "p1"
-        p2_dir = tmp_path / "p2"
-        p1_dir.mkdir()
-        p2_dir.mkdir()
 
-        c1 = Collection(str(p1_dir / "collection.anki2"))
-        c2 = Collection(str(p2_dir / "collection.anki2"))
-        try:
-            opts = ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True)
-            c1.import_anki_package(
-                ImportAnkiPackageRequest(package_path=str(orig_apkg), options=opts)
-            )
-            c2.import_anki_package(
-                ImportAnkiPackageRequest(package_path=str(edit_apkg), options=opts)
-            )
+def verify_poc_entries(manifest: dict, work_dir: Path) -> None:
+    poc = manifest["poc"]
+    opts = ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True)
 
-            s1 = snapshot_anki_profile(c1)
-            s2 = snapshot_anki_profile(c2)
+    # Legacy PoC
+    for item in poc["legacy"]:
+        name = item["name"]
+        orig = Path(item["origPath"])
+        edited = Path(item["editedPath"])
+        fmt = "anki2" if name == "legacy-anki2.apkg" else "anki21"
+        case_dir = work_dir / f"poc-{orig.stem}"
+        (case_dir / "orig").mkdir(parents=True)
+        (case_dir / "edit").mkdir(parents=True)
+        before = read_apkg_raw(orig, fmt, case_dir / "orig")
+        after = read_apkg_raw(edited, fmt, case_dir / "edit")
+        for tbl in before["tables"]:
+            if tbl != "notes":
+                assert before["tables"][tbl] == after["tables"][tbl], f"{name}: changed {tbl}"
+        assert before["media"] == after["media"]
 
-            assert s1["cards"] == s2["cards"], (
-                f"Card schedules differ: {s1['cards']} vs {s2['cards']}"
-            )
-            assert s1["revlog"] == s2["revlog"], (
-                "Revlog differs between original and edited imports"
-            )
-            assert s1["media"] == s2["media"], (
-                "Imported media differs between original and edited"
-            )
-            assert len(s1["media"]) == 2, f"Expected 2 media files, got {s1['media']}"
+    # Modern FSRS PoC
+    m_fsrs = poc["modernFsrs"]
+    fsrs_dir = work_dir / "poc-modern-fsrs"
+    (fsrs_dir / "o").mkdir(parents=True)
+    (fsrs_dir / "n").mkdir(parents=True)
+    (fsrs_dir / "e").mkdir(parents=True)
+    orig_raw = read_apkg_raw(Path(m_fsrs["origPath"]), "anki21b", fsrs_dir / "o")
+    noop_raw = read_apkg_raw(Path(m_fsrs["noopPath"]), "anki21b", fsrs_dir / "n")
+    edit_raw = read_apkg_raw(Path(m_fsrs["editedPath"]), "anki21b", fsrs_dir / "e")
+    assert orig_raw["media"] == noop_raw["media"] == edit_raw["media"]
+    for tbl in SCHEMA_18_TABLES:
+        assert orig_raw["tables"][tbl] == noop_raw["tables"][tbl]
+        if tbl != "notes":
+            assert orig_raw["tables"][tbl] == edit_raw["tables"][tbl]
 
-            changed_guids = [
-                nid for nid in s1["notes"] if s1["notes"][nid] != s2["notes"][nid]
-            ]
-            assert len(changed_guids) == 1, (
-                f"Expected 1 changed note in Anki profile, got {changed_guids}"
-            )
-            nid = changed_guids[0]
-            assert s2["notes"][nid]["flds"].endswith(
-                'to sip <span class="pos">(ichidan/godan verb)</span>'
-            )
-        finally:
-            c1.close()
-            c2.close()
+    p1 = fsrs_dir / "p1"
+    p2 = fsrs_dir / "p2"
+    p1.mkdir()
+    p2.mkdir()
+    with (
+        closing(Collection(str(p1 / "collection.anki2"))) as c1,
+        closing(Collection(str(p2 / "collection.anki2"))) as c2,
+    ):
+        c1.import_anki_package(ImportAnkiPackageRequest(package_path=m_fsrs["origPath"], options=opts))
+        c2.import_anki_package(ImportAnkiPackageRequest(package_path=m_fsrs["editedPath"], options=opts))
+        s1 = snapshot_anki_profile(c1)
+        s2 = snapshot_anki_profile(c2)
+        assert s1["cards"] == s2["cards"]
+        assert s1["revlog"] == s2["revlog"]
+        assert s1["media"] == s2["media"]
 
-        # 3. Third profile: import original, review again, re-import edited with note update
-        p3_dir = tmp_path / "p3"
-        p3_dir.mkdir()
-        c3 = Collection(str(p3_dir / "collection.anki2"))
-        try:
-            c3.import_anki_package(
-                ImportAnkiPackageRequest(
-                    package_path=str(orig_apkg),
-                    options=ImportAnkiPackageOptions(
-                        with_scheduling=True, with_deck_configs=True
-                    ),
-                )
-            )
-            before_cards_count = len(c3.db.list("SELECT id FROM cards"))
-            before_revlog_count = len(c3.db.list("SELECT id FROM revlog"))
 
-            es_did = c3.decks.id_for_name("Language::Spanish")
-            assert es_did is not None
-            c3.decks.select(es_did)
-            queued = c3.sched.get_queued_cards(fetch_limit=10)
-            assert len(queued.cards) > 0
-            local_card = c3.get_card(queued.cards[0].card.id)
-            local_card.start_timer()
-            c3.sched.answer_card(
-                c3.sched.build_answer(
-                    card=local_card, states=queued.cards[0].states, rating=3
-                )
-            )
-            mid_revlog_count = len(c3.db.list("SELECT id FROM revlog"))
-            assert mid_revlog_count == before_revlog_count + 1
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gate-dir", type=Path, default=None)
+    args = parser.parse_args()
 
-            # Re-import edited package updating notes without overwriting newer local scheduling
-            c3.import_anki_package(
-                ImportAnkiPackageRequest(
-                    package_path=str(edit_apkg),
-                    options=ImportAnkiPackageOptions(
-                        update_notes=IMPORT_ANKI_PACKAGE_UPDATE_CONDITION_IF_NEWER,
-                        with_scheduling=False,
-                        with_deck_configs=False,
-                    ),
-                )
-            )
-            after_cards_count = len(c3.db.list("SELECT id FROM cards"))
-            after_revlog_count = len(c3.db.list("SELECT id FROM revlog"))
-            assert after_cards_count == before_cards_count, (
-                "Re-import created duplicate cards!"
-            )
-            assert after_revlog_count == mid_revlog_count, (
-                "Re-import lost local review history!"
-            )
+    root = Path(__file__).resolve().parent.parent
 
-            updated_flds = c3.db.list("SELECT flds FROM notes")
-            assert any(
-                'to sip <span class="pos">(ichidan/godan verb)</span>' in f
-                for f in updated_flds
-            ), "Re-import did not update Back field"
-        finally:
-            c3.close()
+    if args.gate_dir is not None:
+        manifest = json.loads((args.gate_dir / "gate-manifest.json").read_text())
+        with tempfile.TemporaryDirectory(prefix="anki-verify-") as tmp:
+            tmp_path = Path(tmp)
+            verify_poc_entries(manifest, tmp_path)
+            for entry in manifest["m1Formats"]:
+                verify_m1_format_entry(entry, tmp_path)
+    else:
+        with tempfile.TemporaryDirectory(prefix="anki-standalone-") as gate_tmp:
+            gate_path = Path(gate_tmp)
+            subprocess.run(
+                [
+                    "node",
+                    str(root / "scripts" / "verify_compatibility_gate.mjs"),
+                    "--prepare-only",
+                    str(gate_path),
+                ],
+                check=True,
+                cwd=str(root),
+            )
+            manifest = json.loads((gate_path / "gate-manifest.json").read_text())
+            with tempfile.TemporaryDirectory(prefix="anki-verify-") as tmp:
+                tmp_path = Path(tmp)
+                verify_poc_entries(manifest, tmp_path)
+                for entry in manifest["m1Formats"]:
+                    verify_m1_format_entry(entry, tmp_path)
 
     print("ALL CONTRACT & 3-PROFILE ANKI 26.9.4 IMPORT CHECKS PASSED")
 

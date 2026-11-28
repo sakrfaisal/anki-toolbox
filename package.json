@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "verify:engine": "node scripts/verify_engine.mjs",
-    "verify:fixtures": "node scripts/verify_fixtures.mjs"
+    "verify:fixtures": "node scripts/verify_fixtures.mjs",
+    "verify:compat": "node scripts/verify_compatibility_gate.mjs"
   },
   "dependencies": {
     "ankipack": "0.3.1",
