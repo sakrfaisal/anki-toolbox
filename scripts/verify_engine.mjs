@@ -114,11 +114,107 @@ const noSchedInfo = noSchedSession.inspect();
 assert.equal(noSchedInfo.hasScheduling, false, "Expected no scheduling on modern-no-sched.apkg");
 assert.equal(noSchedInfo.revlogCount, 0);
 
-// 9. Negative boundary tests
-assert.throws(
-  () => ApkgSession.open(readFixture("legacy-v11.apkg"), "legacy-v11.apkg", SQL),
-  (err) => err instanceof EngineError && err.code === "LEGACY_PACKAGE"
-);
+// 9. Preserve the legacy ZIP layout, database, and original media on export.
+for (const [fileName, dbName] of [
+  ["legacy-v11.apkg", "collection.anki21"],
+  ["legacy-anki21.apkg", "collection.anki21"],
+  ["legacy-anki2.apkg", "collection.anki2"],
+]) {
+  const input = readFixture(fileName);
+  const legacy = ApkgSession.open(input, fileName, SQL);
+  const inspection = legacy.inspect();
+  assert.equal(inspection.format, "legacy");
+  assert.equal(inspection.cardCount, 4);
+  assert.equal(inspection.revlogCount, 2);
+  assert.equal(inspection.mediaRefs.availableCount, 2);
+  const note = inspection.basicNotes.find((item) => item.backEditablePrefix.startsWith("to drink"));
+  assert.ok(note);
+  const edited = await legacy.exportWithBackEdit(note.id, "to sip ");
+  assert.deepEqual((await legacy.exportNoop()).bytes, input);
+  const before = unzipSync(input);
+  const after = unzipSync(edited.bytes);
+  assert.deepEqual(Object.keys(after).sort(), Object.keys(before).sort());
+  for (const key of Object.keys(before).filter((key) => key !== dbName)) {
+    assert.deepEqual(after[key], before[key], `Unexpected change to ${fileName} member ${key}`);
+  }
+  assert.equal(
+    ApkgSession.open(edited.bytes, edited.fileName, SQL).inspect()
+      .basicNotes.find((item) => item.id === note.id)?.backRaw,
+    'to sip <span class="pos">(ichidan/godan verb)</span>'
+  );
+  fs.writeFileSync(path.join(outDir, `edited-${fileName}`), edited.bytes);
+}
+
+// 9b. Regression: legacy sortf=0 preserves historical sfld/csum; sortf=1 updates sfld;
+//     unsupported SQLite triggers fail cleanly without damaging the active session.
+{
+  const baseBytes = readFixture("legacy-v11.apkg");
+
+  // Case A: sortf === 0 with historical sfld/csum normalization
+  const frontEntries = unzipSync(baseBytes);
+  const frontDb = new SQL.Database(frontEntries["collection.anki21"]);
+  const frontSession0 = ApkgSession.open(baseBytes, "legacy-sort-front.apkg", SQL);
+  const targetFrontNote = frontSession0.inspect().basicNotes.find((n) => n.backEditablePrefix.startsWith("to drink"));
+  assert.ok(targetFrontNote);
+  frontDb.run("UPDATE notes SET sfld = ?, csum = ? WHERE id = ?", [
+    "飲む (historical-raw)",
+    123456789,
+    targetFrontNote.id,
+  ]);
+  frontEntries["collection.anki21"] = new Uint8Array(frontDb.export());
+  frontDb.close();
+  const frontSortedBytes = zipSync(frontEntries);
+  const frontSortedSession = ApkgSession.open(frontSortedBytes, "legacy-sort-front.apkg", SQL);
+  const frontEdited = await frontSortedSession.exportWithBackEdit(targetFrontNote.id, "to sip ");
+  const frontAfterDb = new SQL.Database(unzipSync(frontEdited.bytes)["collection.anki21"]);
+  const frontAfterRow = frontAfterDb.exec("SELECT flds, sfld, csum FROM notes WHERE id = ?", [targetFrontNote.id])[0].values[0];
+  frontAfterDb.close();
+  assert.equal(frontAfterRow[0], '飲む\x1fto sip <span class="pos">(ichidan/godan verb)</span>');
+  assert.equal(frontAfterRow[1], "飲む (historical-raw)", "sortf=0 must preserve original sfld exactly");
+  assert.equal(frontAfterRow[2], 123456789, "sortf=0 must preserve original csum exactly");
+
+  // Case B: sortf === 1 updates sfld to changed Back sort value while preserving csum
+  const backEntries = unzipSync(baseBytes);
+  const backDb = new SQL.Database(backEntries["collection.anki21"]);
+  const modelsJson = backDb.exec("SELECT models FROM col")[0].values[0][0];
+  const models = JSON.parse(String(modelsJson));
+  const targetMid = String(backDb.exec("SELECT mid FROM notes WHERE id = ?", [targetFrontNote.id])[0].values[0][0]);
+  models[targetMid].sortf = 1;
+  backDb.run("UPDATE col SET models = ?", [JSON.stringify(models)]);
+  backDb.run("UPDATE notes SET sfld = ?, csum = ? WHERE id = ?", [
+    "to drink (ichidan/godan verb)",
+    987654321,
+    targetFrontNote.id,
+  ]);
+  backEntries["collection.anki21"] = new Uint8Array(backDb.export());
+  backDb.close();
+  const backSortedBytes = zipSync(backEntries);
+  const backSortedSession = ApkgSession.open(backSortedBytes, "legacy-sort-back.apkg", SQL);
+  const backEdited = await backSortedSession.exportWithBackEdit(targetFrontNote.id, "to sip ");
+  const backAfterDb = new SQL.Database(unzipSync(backEdited.bytes)["collection.anki21"]);
+  const backAfterRow = backAfterDb.exec("SELECT flds, sfld, csum FROM notes WHERE id = ?", [targetFrontNote.id])[0].values[0];
+  backAfterDb.close();
+  assert.equal(backAfterRow[0], '飲む\x1fto sip <span class="pos">(ichidan/godan verb)</span>');
+  assert.equal(backAfterRow[1], "to sip (ichidan/godan verb)", "sortf=1 must update sfld to changed Back sort value");
+  assert.equal(backAfterRow[2], 987654321, "sortf=1 must preserve Front-derived csum");
+
+  // Case C: unsupported SQLite trigger surfaces UNSUPPORTED_SCHEMA without damaging session
+  const trigEntries = unzipSync(baseBytes);
+  const trigDb = new SQL.Database(trigEntries["collection.anki21"]);
+  trigDb.run("CREATE TRIGGER block_note_update AFTER UPDATE ON notes BEGIN SELECT 1; END;");
+  trigEntries["collection.anki21"] = new Uint8Array(trigDb.export());
+  trigDb.close();
+  const trigBytes = zipSync(trigEntries);
+  const trigSession = ApkgSession.open(trigBytes, "legacy-trigger.apkg", SQL);
+  await assert.rejects(
+    () => trigSession.exportWithBackEdit(targetFrontNote.id, "to sip "),
+    (err) => err instanceof EngineError && err.code === "UNSUPPORTED_SCHEMA"
+  );
+  assert.equal(trigSession.inspect().noteCount, 4, "Session inspection must remain intact after failed export");
+  assert.deepEqual((await trigSession.exportNoop()).bytes, trigBytes, "Session no-op export must remain intact after failed export");
+}
+
+// 10. Negative boundary tests
 assert.throws(
   () => ApkgSession.open(readFixture("corrupt-not-zip.apkg"), "corrupt-not-zip.apkg", SQL),
   (err) => err instanceof EngineError && err.code === "NOT_A_ZIP"

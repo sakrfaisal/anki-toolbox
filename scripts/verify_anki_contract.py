@@ -8,6 +8,7 @@ import io
 import sqlite3
 import tempfile
 import zipfile
+from contextlib import closing
 from pathlib import Path
 
 import zstandard as zstd
@@ -73,6 +74,71 @@ def read_apkg_raw(apkg_path: Path, work_dir: Path) -> dict:
     return {"tables": tables, "media": media}
 
 
+def verify_legacy_contracts(root: Path, work_dir: Path) -> None:
+    fixtures = (
+        ("legacy-v11.apkg", "collection.anki21"),
+        ("legacy-anki21.apkg", "collection.anki21"),
+        ("legacy-anki2.apkg", "collection.anki2"),
+    )
+    options = ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True)
+    for name, db_member in fixtures:
+        original = root / "fixtures" / name
+        edited = root / ".tmp-test" / f"edited-{name}"
+        case = work_dir / original.stem
+        case.mkdir()
+        stored = []
+        for package in (original, edited):
+            with zipfile.ZipFile(package) as archive:
+                database_path = case / f"{package.stem}.sqlite"
+                database_path.write_bytes(archive.read(db_member))
+            with closing(sqlite3.connect(database_path)) as database:
+                tables = ("col", "notes", "cards", "revlog", "graves")
+                rows = {
+                    table: database.execute(
+                        f"SELECT * FROM {table} ORDER BY {TABLE_ORDER_BY[table]}"
+                    ).fetchall()
+                    for table in tables
+                }
+                rows["schema"] = database.execute("SELECT * FROM sqlite_master ORDER BY name").fetchall()
+                stored.append(rows)
+
+        before, after = stored
+        for table in before:
+            if table != "notes":
+                assert before[table] == after[table], f"{name} changed {table}"
+        changes = [(a, b) for a, b in zip(before["notes"], after["notes"], strict=True) if a != b]
+        assert len(changes) == 1, name
+        old, new = changes[0]
+        assert old[:3] == new[:3] and old[5] == new[5] and old[7:] == new[7:], name
+        assert new[3] > old[3] and new[4] == -1, name
+        assert new[6] == old[6].replace("to drink", "to sip", 1), name
+
+        original_profile = case / "original"
+        edited_profile = case / "edited"
+        original_profile.mkdir()
+        edited_profile.mkdir()
+        with (
+            closing(Collection(str(original_profile / "collection.anki2"))) as initial,
+            closing(Collection(str(edited_profile / "collection.anki2"))) as modified,
+        ):
+            for profile, package in ((initial, original), (modified, edited)):
+                profile.import_anki_package(
+                    ImportAnkiPackageRequest(package_path=str(package), options=options)
+                )
+            first = snapshot_anki_profile(initial)
+            second = snapshot_anki_profile(modified)
+            assert {**first, "notes": second["notes"]} == second, name
+            assert len(second["cards"]) == 4 and len(second["revlog"]) == 2, name
+            assert len(second["media"]) == 2, name
+            assert second["notes"][new[0]]["flds"] == new[6], name
+
+            initial.import_anki_package(
+                ImportAnkiPackageRequest(package_path=str(edited), options=options)
+            )
+            assert snapshot_anki_profile(initial) == second, f"{name} re-import diverged"
+        print(f"{name}: layout, SQLite records, media, Anki import and re-import passed")
+
+
 def snapshot_anki_profile(col: Collection) -> dict:
     notes = {
         row[0]: {"guid": row[1], "flds": row[6], "tags": row[5]}
@@ -116,6 +182,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="anki-verify-") as tmp:
         tmp_path = Path(tmp)
+        verify_legacy_contracts(root, tmp_path)
         r1_dir = tmp_path / "r1"
         r2_dir = tmp_path / "r2"
         r3_dir = tmp_path / "r3"

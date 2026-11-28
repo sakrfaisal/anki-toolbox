@@ -1,6 +1,6 @@
 # Anki Toolbox — Phase 1 PoC
 
-Browser-local proof of concept for inspecting and safely editing a single canonical `Basic` note's `Back` field inside a modern Anki `.apkg` package without losing scheduling, FSRS state, review history, presets, or media.
+Browser-local proof of concept for inspecting and safely editing a single canonical `Basic` note's `Back` field inside modern and legacy Anki `.apkg` packages without losing scheduling, FSRS/SM-2 state, review history, presets, or media.
 
 ## Dependencies & Setup
 
@@ -51,15 +51,17 @@ Browser-local proof of concept for inspecting and safely editing a single canoni
 
 ## Tested Boundary & Conservative Coverage
 
-- **Supported**: Modern Anki 23.10+ `.apkg` exports containing `meta` (`PackageMetadata_Version.LATEST`) and `collection.anki21b` (schema 18, Zstd-compressed). Tested against Anki `26.9.4`.
-- **Resource & Zstd bounds**: Enforces `50 MiB` archive size (checked on `File.size` before buffering and on bytes), `10,000` ZIP entries, `150 MiB` outer/inner expanded bytes, `64 MiB` decompressed `collection.anki21b`, `8 MiB` decompressed `media` index, and `32 MiB` per decompressed media file with a single-frame Zstd window check before bounded streaming via `fzstd.Decompress`. These are parser limits. Safe device-specific file sizes are still unmeasured.
-- **Rejected with explicit errors**: Legacy `.apkg` (`collection.anki2` / `collection.anki21`), conflicting metadata, `.colpkg` / `collection.apkg` backups, non-ZIP or corrupt archives, and oversized payloads.
+- **Supported**:
+  - **Modern `.apkg`**: Anki 23.10+ exports containing `meta` (`PackageMetadata_Version.LATEST`) and `collection.anki21b` (schema 18, Zstd-compressed). Tested against Anki `26.9.4`.
+  - **Legacy `.apkg`**: Schema 11 packages containing `collection.anki21` (with or without `meta`) or `collection.anki2` (pre-metadata layout). Legacy edits are written in-place to the original schema 11 SQLite database, preserving the original ZIP layout, untouched entries, `col`, `cards`, `revlog`, `graves`, `csum`, and media bytes; `sfld` is preserved when the note type sorts by `Front` (`sortf === 0`) and updated when sorting by `Back` (`sortf === 1`).
+  - **Pre-metadata test layout qualification**: `legacy-v11.apkg` is exported directly by official Anki `26.9.4` (`legacy=True`). The pre-metadata test fixtures `legacy-anki21.apkg` and `legacy-anki2.apkg` are derived from that official Anki `legacy-v11.apkg` export by stripping `meta` and (for `legacy-anki2.apkg`) renaming `collection.anki21` to `collection.anki2`.
+- **Resource & Zstd bounds**: Enforces `50 MiB` archive size (checked on `File.size` before buffering and on bytes), `10,000` ZIP entries, `150 MiB` outer/inner expanded bytes, `64 MiB` decompressed `collection.anki21b` / legacy collection, `8 MiB` decompressed `media` index, and `32 MiB` per decompressed/legacy media file with a single-frame Zstd window check before bounded streaming via `fzstd.Decompress`. These are parser limits; safe device-specific file sizes on physical mobile hardware are still unmeasured.
+- **Rejected with explicit errors**: Conflicting metadata or collection databases, `.colpkg` / `collection.apkg` backups, non-ZIP or corrupt archives, unsupported schemas or legacy databases with SQLite triggers, and oversized payloads.
 - **Conservative editing coverage**: Single selected canonical `Basic` note (`Front`, `Back` fields) with a single card at ordinal `0` (`cards.length === 1 && ord === 0`), verified pre/post `setField`. Preserves trailing HTML/`[sound:...]` tokens and rejects blank faces, `U+001F` field separators, NUL/lone surrogates, `> 32,768` char replacements, markup additions (`<`, `>`, `[sound:...]`), and template braces (`{{`, `}}`).
+
 ## Verification results
 
-- TypeScript, the production build, the engine checks and the three-profile Anki 26.09.4 contract passed. The re-import test preserves study reviews made after the original deck was exported.
-- Chrome passed the file selection, legacy and corrupt input, edit preview, download, cancel and reselection checks. The desktop and 390px layouts were visually reviewed. During package processing the browser requested only local worker and WASM assets.
-- WebKit passed opening, previewing, editing and downloading in an emulated iPhone viewport at 402px. Both browser exports passed the independent package comparison.
-- Anki Desktop 26.09.4 imported a browser-produced file through its import dialog in a disposable profile. All four cards appeared with the edited note and both Unicode-named media files.
-- The no-edit export rewrites the archive container. ankipack omits Anki's legacy compatibility stub and SQLite planner statistics and rewrites its collation declarations. The tests compare note and card identities, scheduling rows, review history, templates, settings and decoded media bytes.
+- TypeScript (`npm run typecheck`), production build (`npm run build`), engine & boundary checks (`node scripts/verify_engine.mjs`), and the independent SQLite/Zstd/Media + 3-profile Anki `26.9.4` contract (`scripts/verify_anki_contract.py`) pass for modern (`modern-fsrs.apkg`) and all three legacy layouts (`legacy-v11.apkg`, `legacy-anki21.apkg`, `legacy-anki2.apkg`), including `sortf = 0` / `sortf = 1` regressions and trigger-mutation rejection.
+- The modern no-edit export rewrites the archive container (`ankipack` omits Anki's legacy compatibility stub and SQLite planner statistics and rewrites its collation declarations), while preserving note and card identities, scheduling rows, review history, templates, settings, and decoded media bytes. Legacy no-edit exports return the original archive bytes unchanged.
+- Desktop Chrome and WebKit in an emulated iPhone viewport covered opening, editing and downloading legacy packages. The edit-and-download output from Chrome also passed a smoke test in the Anki Desktop 26.09.4 import dialog in a disposable profile.
 - Physical iOS and Android testing and device-specific archive capacity remain open.

@@ -1,4 +1,4 @@
-import { unzipSync } from "fflate";
+import { unzipSync, zipSync } from "fflate";
 import { Decompress } from "fzstd";
 import { Collection, AnkipackError } from "ankipack";
 import type { SqlJsStatic } from "sql.js";
@@ -305,16 +305,15 @@ function decodePackageMetaVersion(meta: Uint8Array): number | null {
   return null;
 }
 
-/**
- * Enforces archive size, outer ZIP entry/expanded limits, modern format
- * metadata, and inner Zstd stream bounds before handing bytes to ankipack.
- */
-function preflightModernApkg(bytes: Uint8Array, fileName: string): number {
+type CollectionMember = "collection.anki2" | "collection.anki21" | "collection.anki21b";
+type ArchiveEntries = Record<string, Uint8Array>;
+
+function readApkgEntries(bytes: Uint8Array, fileName: string): ArchiveEntries {
   const baseName = fileName.split(/[/\\]/).pop() ?? fileName;
   if (/\.colpkg$/i.test(baseName) || /^collection\.apkg$/i.test(baseName)) {
     throw new EngineError(
       "COLLECTION_BACKUP",
-      "Collection backups (.colpkg or collection.apkg) are not supported. Export a deck as a modern .apkg package instead."
+      "Collection backups (.colpkg or collection.apkg) are not supported. Export an individual deck as an .apkg file."
     );
   }
 
@@ -327,11 +326,14 @@ function preflightModernApkg(bytes: Uint8Array, fileName: string): number {
 
   const names = new Set<string>();
   let declaredExpandedBytes = 0;
-  let entries: Record<string, Uint8Array>;
+  let entries: ArchiveEntries;
 
   try {
     entries = unzipSync(bytes, {
       filter(file) {
+        if (!/^(?:meta|media|collection\.anki(?:2|21|21b)|\d+)$/.test(file.name)) {
+          throw new EngineError("CORRUPT_PACKAGE", "Archive has an entry outside the supported Anki layout.");
+        }
         if (names.has(file.name)) {
           throw new EngineError("CORRUPT_PACKAGE", "Archive contains duplicate entry names.");
         }
@@ -374,80 +376,48 @@ function preflightModernApkg(bytes: Uint8Array, fileName: string): number {
     }
   }
 
-  const meta = entries["meta"];
-  const modernCol = entries["collection.anki21b"];
-  const hasLegacy1 = entries["collection.anki2"] !== undefined;
-  const hasLegacy2 = entries["collection.anki21"] !== undefined;
+  return entries;
+}
 
-  if (meta === undefined) {
-    if (hasLegacy1 || hasLegacy2) {
-      throw new EngineError(
-        "LEGACY_PACKAGE",
-        "Legacy .apkg format detected. Re-export from Anki 23.10+ with 'Support older Anki versions' unchecked so the package includes modern metadata and collection.anki21b."
-      );
-    }
-    throw new EngineError(
-      "CORRUPT_PACKAGE",
-      "Missing required modern package metadata (meta)."
-    );
+function collectionMember(entries: ArchiveEntries): CollectionMember {
+  const meta = entries.meta;
+  const version = meta
+    ? decodePackageMetaVersion(meta)
+    : (entries["collection.anki21"] ? 2 : 1);
+  const members = ["collection.anki2", "collection.anki21", "collection.anki21b"] as const;
+  if (version !== 1 && version !== 2 && version !== 3) {
+    throw new EngineError("UNSUPPORTED_SCHEMA", "Unsupported or damaged APKG metadata.");
   }
-
-  const metaVersion = decodePackageMetaVersion(meta);
-  if (metaVersion === 1 || metaVersion === 2) {
-    throw new EngineError(
-      "LEGACY_PACKAGE",
-      "Legacy .apkg metadata version detected. Re-export from Anki 23.10+ in the modern format."
-    );
+  const member = members[version - 1];
+  if (!entries[member]) {
+    throw new EngineError("CORRUPT_PACKAGE", `The package is missing ${member}.`);
   }
-  if (metaVersion !== 3) {
-    throw new EngineError(
-      "UNSUPPORTED_SCHEMA",
-      "Unsupported or damaged package metadata version."
-    );
+  if ((version !== 3 && entries["collection.anki21b"])
+    || (version !== 2 && entries["collection.anki21"])) {
+    throw new EngineError("CORRUPT_PACKAGE", "Conflicting collection databases in this package.");
   }
+  return member;
+}
 
-  if (hasLegacy2) {
-    throw new EngineError(
-      "CORRUPT_PACKAGE",
-      "Conflicting package metadata: modern meta cannot be combined with collection.anki21."
-    );
-  }
-
-  if (modernCol === undefined) {
-    throw new EngineError(
-      "CORRUPT_PACKAGE",
-      "Missing required modern collection database (collection.anki21b)."
-    );
-  }
-
-  // Enforce bounded Zstd streaming on all inner compressed payloads before Collection.open
-  let totalInnerBytes = decompressZstdBounded(
-    modernCol,
-    PACKAGE_LIMITS.maxCollectionBytes,
-    "collection.anki21b"
-  );
-
+function checkModernEntries(entries: ArchiveEntries, mediaKeys: string[]): void {
   const mediaIndex = entries["media"];
   if (!mediaIndex?.byteLength) {
     throw new EngineError("CORRUPT_PACKAGE", "Missing required modern media index.");
   }
+  let totalInnerBytes = decompressZstdBounded(
+    entries["collection.anki21b"],
+    PACKAGE_LIMITS.maxCollectionBytes,
+    "collection.anki21b"
+  );
   totalInnerBytes += decompressZstdBounded(
     mediaIndex,
     PACKAGE_LIMITS.maxMediaIndexBytes,
     "media index"
   );
 
-  let mediaCount = 0;
-  for (const [key, payload] of Object.entries(entries)) {
-    if (key === "meta" || key === "media" || key === "collection.anki21b" || key === "collection.anki2") {
-      continue;
-    }
-    if (!/^\d+$/.test(key)) {
-      throw new EngineError("CORRUPT_PACKAGE", "Archive has an entry outside the supported Anki layout.");
-    }
-    mediaCount++;
+  for (const key of mediaKeys) {
     totalInnerBytes += decompressZstdBounded(
-      payload,
+      entries[key],
       PACKAGE_LIMITS.maxMediaFileBytes,
       `media entry ${key}`
     );
@@ -458,7 +428,41 @@ function preflightModernApkg(bytes: Uint8Array, fileName: string): number {
       );
     }
   }
-  return mediaCount;
+}
+
+function checkLegacyEntries(
+  entries: ArchiveEntries,
+  member: CollectionMember,
+  mediaKeys: string[]
+): Set<string> {
+  if (entries[member].length > PACKAGE_LIMITS.maxCollectionBytes
+    || (entries.media?.length ?? 0) > PACKAGE_LIMITS.maxMediaIndexBytes
+    || mediaKeys.some((key) => entries[key].length > PACKAGE_LIMITS.maxMediaFileBytes)) {
+    throw new EngineError("EXPANDED_TOO_LARGE", "A legacy collection or media entry exceeds its size limit.");
+  }
+  let index: unknown;
+  try {
+    const bytes = entries.media;
+    index = bytes?.length ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) : {};
+  } catch (cause) {
+    throw new EngineError("CORRUPT_PACKAGE", "The legacy media index is damaged.", { cause });
+  }
+  if (!index || typeof index !== "object" || Array.isArray(index)) {
+    throw new EngineError("CORRUPT_PACKAGE", "The legacy media index must map indexes to filenames.");
+  }
+  const filenames = new Set<string>();
+  const indexedFiles = Object.entries(index);
+  const available = new Set(mediaKeys);
+  for (const [key, filename] of indexedFiles) {
+    if (!available.has(key) || typeof filename !== "string" || !filename) {
+      throw new EngineError("CORRUPT_PACKAGE", "The legacy media index has a missing file or invalid name.");
+    }
+    filenames.add(filename);
+  }
+  if (indexedFiles.length !== available.size || filenames.size !== available.size) {
+    throw new EngineError("CORRUPT_PACKAGE", "Legacy media entries do not match their index.");
+  }
+  return filenames;
 }
 
 export class ApkgSession {
@@ -466,19 +470,23 @@ export class ApkgSession {
   readonly fileSizeBytes: number;
   private readonly sourceBytes: Uint8Array;
   private readonly SQL: SqlJsStatic;
+  private readonly member: CollectionMember;
   private readonly inspection: PackageInspection;
 
   private constructor(
     fileName: string,
     sourceBytes: Uint8Array,
     SQL: SqlJsStatic,
-    collection: Collection
+    member: CollectionMember,
+    collection: Collection,
+    legacyMediaNames: Set<string> | undefined
   ) {
     this.fileName = fileName;
     this.fileSizeBytes = sourceBytes.byteLength;
     this.sourceBytes = sourceBytes;
     this.SQL = SQL;
-    this.inspection = this.inspectCollection(collection);
+    this.member = member;
+    this.inspection = this.inspectCollection(collection, legacyMediaNames);
   }
 
   static open(
@@ -486,20 +494,28 @@ export class ApkgSession {
     fileName: string,
     SQL: SqlJsStatic
   ): ApkgSession {
-    const mediaCount = preflightModernApkg(bytes, fileName);
+    const entries = readApkgEntries(bytes, fileName);
+    const member = collectionMember(entries);
+    const mediaKeys = Object.keys(entries).filter((key) => /^\d+$/.test(key));
+    let legacyMediaNames: Set<string> | undefined;
+    if (member === "collection.anki21b") {
+      checkModernEntries(entries, mediaKeys);
+    } else {
+      legacyMediaNames = checkLegacyEntries(entries, member, mediaKeys);
+    }
     const immutableCopy = new Uint8Array(bytes);
     const collection = openCollectionOrThrow(immutableCopy, SQL);
-    if (collection.data.media.length !== mediaCount) {
+    if (collection.data.media.length !== mediaKeys.length) {
       throw new EngineError("CORRUPT_PACKAGE", "Archive media entries do not match their index.");
     }
-    return new ApkgSession(fileName, immutableCopy, SQL, collection);
+    return new ApkgSession(fileName, immutableCopy, SQL, member, collection, legacyMediaNames);
   }
 
   inspect(): PackageInspection {
     return this.inspection;
   }
 
-  private inspectCollection(collection: Collection): PackageInspection {
+  private inspectCollection(collection: Collection, legacyMediaNames?: Set<string>): PackageInspection {
     const data = collection.data;
     const deckNames = collection.deckNames();
     const deckById = new Map(
@@ -513,7 +529,7 @@ export class ApkgSession {
       cardsByNoteId.set(card.nid, list);
     }
 
-    const mediaNames = new Set(data.media.map((m) => m.name));
+    const mediaNames = legacyMediaNames ?? new Set(data.media.map((m) => m.name));
     const allFields: string[] = [];
     const basicNotes: BasicNoteSummary[] = [];
     let unsupportedNoteCount = 0;
@@ -566,6 +582,7 @@ export class ApkgSession {
     return {
       fileName: this.fileName,
       fileSizeBytes: this.fileSizeBytes,
+      format: this.member === "collection.anki21b" ? "modern" : "legacy",
       deckCount: deckNames.length,
       deckNames,
       noteCount: data.notes.length,
@@ -581,8 +598,9 @@ export class ApkgSession {
   }
 
   async exportNoop(): Promise<ExportResult> {
-    const collection = openCollectionOrThrow(this.sourceBytes, this.SQL);
-    const bytes = await collection.toUint8Array(this.SQL);
+    const bytes = this.member === "collection.anki21b"
+      ? await openCollectionOrThrow(this.sourceBytes, this.SQL).toUint8Array(this.SQL)
+      : this.sourceBytes.slice();
     return {
       bytes,
       fileName: buildOutputFileName(this.fileName, "noop"),
@@ -631,7 +649,13 @@ export class ApkgSession {
       );
     }
 
+    const row = collection.data.notes.find((item) => item.id === noteId)!;
+    const originalFields = row.flds;
+    const originalMod = row.mod;
     await note.setField("Back", validation.afterBack);
+    if (validation.changed && row.mod <= originalMod) {
+      row.mod = originalMod + 1;
+    }
 
     const postCards = collection.data.cards
       .filter((c) => c.nid === noteId)
@@ -649,7 +673,27 @@ export class ApkgSession {
       );
     }
 
-    const bytes = await collection.toUint8Array(this.SQL);
+    let bytes: Uint8Array;
+    if (this.member === "collection.anki21b") {
+      bytes = await collection.toUint8Array(this.SQL);
+    } else if (!validation.changed) {
+      bytes = this.sourceBytes.slice();
+    } else {
+      const [front, back, ...extra] = originalFields.split("\x1f");
+      const editedFields = `${front}\x1f${validation.afterBack}`;
+      if (extra.length || back !== beforeBack || row.flds !== editedFields) {
+        throw new EngineError("INVALID_EDIT", "This edit would change more than the selected Back field.");
+      }
+      bytes = this.writeLegacyEdit(
+        noteId,
+        note.guid,
+        row.mid,
+        originalFields,
+        editedFields,
+        row.sfld,
+        row.mod
+      );
+    }
 
     return {
       bytes,
@@ -659,6 +703,56 @@ export class ApkgSession {
       beforeBack,
       afterBack: validation.afterBack,
     };
+  }
+
+  private writeLegacyEdit(
+    noteId: number,
+    guid: string,
+    mid: number,
+    originalFields: string,
+    editedFields: string,
+    editedSortField: string | number,
+    modified: number
+  ): Uint8Array {
+    // ankipack reads a converted view of legacy decks. Save the edit to the
+    // original SQLite database so its scheduler, schema, and media stay intact.
+    const entries = unzipSync(this.sourceBytes);
+    const database = new this.SQL.Database(entries[this.member]);
+    try {
+      database.run("PRAGMA trusted_schema = OFF");
+      const colRow = database.exec("SELECT ver, models FROM col")[0]?.values[0];
+      const schema = colRow?.[0];
+      const modelsJson = colRow?.[1];
+      const triggers = database.exec("SELECT 1 FROM sqlite_master WHERE type = 'trigger' LIMIT 1");
+      if (schema !== 11 || triggers.length > 0 || typeof modelsJson !== "string") {
+        throw new EngineError("UNSUPPORTED_SCHEMA", "This legacy collection cannot be edited in place.");
+      }
+      let models: Record<string, { sortf?: unknown }>;
+      try {
+        models = JSON.parse(modelsJson) as Record<string, { sortf?: unknown }>;
+      } catch (cause) {
+        throw new EngineError("CORRUPT_PACKAGE", "The legacy collection note types are damaged.", { cause });
+      }
+      const sortFieldIndex = models?.[String(mid)]?.sortf;
+      if (sortFieldIndex !== 0 && sortFieldIndex !== 1) {
+        throw new EngineError("UNSUPPORTED_SCHEMA", "This legacy note type sort field is not supported for in-place editing.");
+      }
+      // Preserve original sfld and csum when sorting by Front (sortf === 0).
+      // Only update sfld to the changed Back sort value when sorting by Back (sortf === 1).
+      const nextSortField = sortFieldIndex === 1 ? editedSortField : null;
+      database.run(
+        `UPDATE notes SET flds = ?, sfld = coalesce(?, sfld), mod = max(mod + 1, ?), usn = -1
+         WHERE id = ? AND guid = ? AND mid = ? AND flds = ?`,
+        [editedFields, nextSortField, modified, noteId, guid, mid, originalFields]
+      );
+      if (database.getRowsModified() !== 1) {
+        throw new EngineError("INVALID_EDIT", "The selected note no longer matches the original record.");
+      }
+      entries[this.member] = new Uint8Array(database.export());
+    } finally {
+      database.close();
+    }
+    return zipSync(entries);
   }
 }
 

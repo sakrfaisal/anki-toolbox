@@ -184,6 +184,20 @@ def main() -> None:
         finally:
             col.close()
 
+    # Reuse the Anki-exported schema 11 database in both pre-metadata layouts.
+    with zipfile.ZipFile(fixtures_dir / "legacy-v11.apkg") as source:
+        with zipfile.ZipFile(fixtures_dir / "legacy-anki21.apkg", "w", zipfile.ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                if name != "meta":
+                    target.writestr(name, source.read(name))
+        with zipfile.ZipFile(fixtures_dir / "legacy-anki2.apkg", "w", zipfile.ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                if name not in {"meta", "collection.anki2"}:
+                    target.writestr(
+                        "collection.anki2" if name == "collection.anki21" else name,
+                        source.read(name),
+                    )
+
     # 4. Corrupt / invalid fixtures
     (fixtures_dir / "corrupt-not-zip.apkg").write_bytes(b"NOT A ZIP ARCHIVE 12345")
     with zipfile.ZipFile(fixtures_dir / "corrupt-missing-col.apkg", "w") as zf:

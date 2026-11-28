@@ -4,7 +4,6 @@ export type EngineErrorCode =
   | "EXPANDED_TOO_LARGE"
   | "NOT_A_ZIP"
   | "COLLECTION_BACKUP"
-  | "LEGACY_PACKAGE"
   | "CORRUPT_PACKAGE"
   | "UNSUPPORTED_SCHEMA"
   | "NO_BASIC_NOTES"
@@ -48,6 +47,7 @@ export interface MediaRefSummary {
 export interface PackageInspection {
   fileName: string;
   fileSizeBytes: number;
+  format: "modern" | "legacy";
   deckCount: number;
   deckNames: string[];
   noteCount: number;

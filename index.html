@@ -3,134 +3,142 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Anki Toolbox — Local APKG Engine PoC</title>
+    <meta name="description" content="Open, inspect, and edit legacy and modern Anki APKG decks privately in your browser." />
+    <title>Anki Toolbox | Edit Anki decks</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <main class="workstation">
-      <header class="workstation-header">
-        <h1>Anki Toolbox</h1>
-        <p class="subtitle">
-          Local modern <code>.apkg</code> inspector and single-note Back editor. Runs in a browser Web Worker; no package data leaves this device.
-        </p>
-      </header>
+    <header class="masthead">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        Anki Toolbox
+      </div>
+      <span class="privacy"><span aria-hidden="true"></span> Processing stays on your device</span>
+    </header>
 
-      <section class="surface" aria-labelledby="package-heading">
-        <h2 id="package-heading">Choose package</h2>
-        <div class="file-row">
-          <div class="field">
-            <label for="apkg-file">Modern Anki package (.apkg)</label>
-            <input
-              type="file"
-              id="apkg-file"
-              name="apkg-file"
-              accept=".apkg,.colpkg"
-              aria-describedby="file-hint"
-            />
-            <span id="file-hint" class="hint">
-              Requires a modern Anki 23.10+ export (<code>meta</code> + <code>collection.anki21b</code>; tested against Anki 26.9.4). Original file stays untouched.
-            </span>
-          </div>
-          <div class="file-actions">
-            <button type="button" id="cancel-btn" class="btn-secondary" disabled>
-              Cancel &amp; Clear
-            </button>
-          </div>
-        </div>
-
-        <div id="status-banner" class="status-banner" role="status" aria-live="polite">
-          Select a modern .apkg file to inspect.
-        </div>
-      </section>
-
-      <section id="inspect-section" class="surface" aria-labelledby="inspect-heading" hidden>
-        <h2 id="inspect-heading">Package summary</h2>
-        <dl class="summary-grid">
-          <div class="summary-item">
-            <dt>Decks</dt>
-            <dd id="sum-decks">—</dd>
-          </div>
-          <div class="summary-item">
-            <dt>Notes / Cards</dt>
-            <dd id="sum-notes-cards">—</dd>
-          </div>
-          <div class="summary-item">
-            <dt>Scheduling &amp; Reviews</dt>
-            <dd id="sum-scheduling">—</dd>
-          </div>
-          <div class="summary-item">
-            <dt>Presets</dt>
-            <dd id="sum-presets">—</dd>
-          </div>
-          <div class="summary-item">
-            <dt>Media Files</dt>
-            <dd id="sum-media">—</dd>
-          </div>
-          <div class="summary-item">
-            <dt>Local Media Refs</dt>
-            <dd id="sum-media-refs">—</dd>
-          </div>
-        </dl>
-        <p id="unsupported-summary" class="hint" hidden></p>
-        <div class="summary-actions">
-          <button type="button" id="export-noop-btn" class="btn-secondary" disabled>
-            Export without edits
-          </button>
-        </div>
-      </section>
-
-      <section id="edit-section" class="surface" aria-labelledby="edit-heading" hidden>
-        <h2 id="edit-heading">Edit one Basic note</h2>
-        <form id="edit-form" novalidate>
-          <div class="field">
-            <label for="note-select">Canonical Basic note</label>
-            <select id="note-select" name="note-id"></select>
-          </div>
-
-          <div class="field">
-            <span class="field-label">Front (read-only text)</span>
-            <pre id="note-front" class="readonly-text"></pre>
-          </div>
-
-          <div class="field">
-            <label for="back-prefix">Back (plain-text editable prefix)</label>
-            <textarea
-              id="back-prefix"
-              name="back-prefix"
-              rows="3"
-              aria-describedby="back-hint back-error"
-              autocomplete="off"
-            ></textarea>
-            <span id="back-hint" class="hint">
-              Plain text only. Markup (<code>&lt;</code>, <code>&gt;</code>), <code>[sound:...]</code>, template braces, and blank values are rejected.
-            </span>
-            <span id="back-error" class="error-text" role="alert" hidden></span>
-          </div>
-
-          <div id="suffix-group" class="field" hidden>
-            <span class="field-label">Preserved Back HTML / media suffix (read-only)</span>
-            <pre id="back-suffix" class="readonly-text"></pre>
-          </div>
-
-          <div class="diff-section" aria-label="Before and after Back comparison">
-            <div class="card-face">
-              <h3>Before (Back)</h3>
-              <pre id="diff-before" class="readonly-text"></pre>
+    <main class="workstation" id="workstation">
+      <section class="library-hero" aria-labelledby="package-heading">
+        <div class="hero-content">
+          <h1 id="package-heading">Edit your<br class="hero-break" /> Anki decks.</h1>
+          <p class="subtitle">Fix a note, check your media, and download a copy in the same format.</p>
+          <div class="file-row">
+            <div class="file-field">
+              <label for="apkg-file">Open an Anki deck</label>
+              <input type="file" id="apkg-file" name="apkg-file" accept=".apkg,.colpkg" aria-describedby="file-hint" />
+              <p id="file-hint" class="file-hint">Legacy and modern <code>.apkg</code> · up to 50 MiB</p>
             </div>
-            <div class="card-face">
-              <h3>After (Back)</h3>
-              <pre id="diff-after" class="readonly-text"></pre>
-            </div>
+            <button type="button" id="cancel-btn" class="button button-quiet" hidden disabled>Clear file</button>
           </div>
+        </div>
 
-          <div class="export-actions">
-            <button type="submit" id="export-edit-btn" class="btn-primary">
-              Export Edited .apkg
-            </button>
+        <div class="hero-art" aria-hidden="true">
+          <div class="study-card study-card-back">
+            <span class="study-label">Back</span>
+            <span class="study-answer">Sunlight through leaves.</span>
           </div>
-        </form>
+          <div class="study-card study-card-front">
+            <span class="study-label">Front</span>
+            <span class="study-word" lang="ja">木漏れ日</span>
+            <span class="study-reading">komorebi</span>
+          </div>
+        </div>
       </section>
+
+      <p id="status-banner" class="status-banner" role="status"></p>
+
+      <div class="workbench" id="workbench" hidden>
+        <aside id="inspect-section" class="summary" aria-labelledby="inspect-heading">
+          <div class="panel-heading">
+            <h2 id="inspect-heading">Deck overview</h2>
+            <span class="format-tag" id="package-format"></span>
+          </div>
+          <dl class="summary-list">
+            <div>
+              <dt>Decks</dt>
+              <dd id="sum-decks"></dd>
+            </div>
+            <div>
+              <dt>Notes and cards</dt>
+              <dd id="sum-notes-cards"></dd>
+            </div>
+            <div>
+              <dt>Study history</dt>
+              <dd id="sum-scheduling"></dd>
+            </div>
+            <div>
+              <dt>Deck presets</dt>
+              <dd id="sum-presets"></dd>
+            </div>
+            <div>
+              <dt>Media files</dt>
+              <dd id="sum-media"></dd>
+            </div>
+            <div>
+              <dt>Image and audio references</dt>
+              <dd id="sum-media-refs"></dd>
+            </div>
+          </dl>
+          <button type="button" id="export-noop-btn" class="button button-outline" disabled>Export without edits</button>
+        </aside>
+
+        <section id="edit-section" class="editor" aria-labelledby="edit-heading" hidden>
+          <div class="panel-heading">
+            <h2 id="edit-heading">Edit a note</h2>
+          </div>
+          <p id="unsupported-summary" class="hint" hidden></p>
+          <p id="empty-editor" class="hint" hidden>This deck has no single-card Basic notes that can be edited here. You can still inspect it and export a copy.</p>
+
+          <form id="edit-form" novalidate>
+            <div class="field">
+              <label for="note-select">Note</label>
+              <select id="note-select" name="note-id"></select>
+            </div>
+
+            <div class="note-fields">
+              <div class="field">
+                <span class="field-label">Front <small>Read only</small></span>
+                <pre id="note-front" class="note-content"></pre>
+              </div>
+
+              <div class="field">
+                <label for="back-prefix">Back</label>
+                <textarea id="back-prefix" name="back-prefix" rows="3" autocomplete="off" aria-describedby="back-hint back-error"></textarea>
+                <span id="back-hint" class="hint">Enter plain text. Existing formatting and media are kept.</span>
+                <span id="back-error" class="error-text" role="alert" hidden></span>
+              </div>
+            </div>
+
+            <div id="suffix-group" class="field preserved" hidden>
+              <span class="field-label">Original formatting and media references</span>
+              <pre id="back-suffix" class="note-content"></pre>
+            </div>
+
+            <section class="comparison" aria-labelledby="comparison-heading">
+              <h3 id="comparison-heading">Compare the back</h3>
+              <div class="diff-section">
+                <div class="card-face card-before">
+                  <span class="card-caption">Before</span>
+                  <pre id="diff-before" class="note-content"></pre>
+                </div>
+                <div class="card-face card-after">
+                  <span class="card-caption">After</span>
+                  <pre id="diff-after" class="note-content"></pre>
+                </div>
+              </div>
+            </section>
+
+            <div class="export-actions">
+              <button type="submit" id="export-edit-btn" class="button button-primary">Download edited deck</button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <details class="package-help">
+        <summary>Which files can I open?</summary>
+        <p>Open a deck exported from Anki as <strong>Anki Deck Package (.apkg)</strong>. Both legacy and modern packages are supported. To work with a collection backup, export the individual deck in Anki first.</p>
+      </details>
     </main>
 
     <script type="module" src="/src/main.ts"></script>
