@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="description"
+      content="Inspect Anki .apkg package format, decks, note types, card counts, study history, and missing image or audio files privately in your browser."
+    />
+    <title>Anki Deck Inspector | Audit Format, Media, and Study History</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+
+    <header class="masthead" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Anki Toolbox</span>
+        </a>
+
+        <div class="privacy">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span>Processing stays on your device</span>
+        </div>
+
+        <nav class="site-nav" aria-label="Primary">
+            <button
+              class="menu-button"
+              type="button"
+              popovertarget="site-menu"
+              popovertargetaction="toggle"
+              aria-controls="site-menu"
+              aria-expanded="false"
+            >
+              <span>Menu</span>
+            </button>
+            <ul id="site-menu" class="site-menu" popover="auto">
+              <li><a href="/">Overview</a></li>
+              <li><a href="/anki-deck-editor/">Deck Editor</a></li>
+              <li><a href="/anki-deck-inspector/" aria-current="page">Deck Inspector</a></li>
+            </ul>
+          </nav>
+      </div>
+    </header>
+
+    <main class="workstation" id="main-content" tabindex="-1">
+      <section class="library-hero library-hero-compact" id="drop-hero" aria-labelledby="inspector-heading">
+        <div class="hero-content">
+          <div>
+            <h1 id="inspector-heading">Anki Deck Inspector</h1>
+            <p class="subtitle">
+              Audit package format, decks, note types, study history, and missing image or audio references before importing or editing.
+            </p>
+          </div>
+          <div class="file-row">
+            <div class="file-field">
+              <label for="apkg-file">Inspect an Anki deck</label>
+              <input
+                type="file"
+                id="apkg-file"
+                name="apkg-file"
+                accept=".apkg,.colpkg"
+                aria-describedby="file-hint"
+              />
+              <p id="file-hint" class="file-hint">
+                Supports <code>.anki21b</code>, <code>.anki21</code>, and <code>.anki2</code> · up to 50 MiB · drag &amp; drop supported
+              </p>
+            </div>
+            <button type="button" id="clear-deck-btn" class="button button-quiet" hidden disabled>
+              Clear file
+            </button>
+          </div>
+        </div>
+
+        <aside class="hero-stat-panel" aria-label="What this inspector checks">
+          <h2>Inspection report includes</h2>
+          <ul>
+            <li>Archive format (<code>.anki21b</code>, <code>.anki21</code>, <code>.anki2</code>) and schema health</li>
+            <li>Decks, note types, editability eligibility, and card counts</li>
+            <li>Missing image and <code>[sound:...]</code> filenames referenced in fields</li>
+          </ul>
+        </aside>
+      </section>
+
+      <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
+
+      <section id="error-card" class="panel-card" aria-labelledby="error-card-title" hidden>
+        <div class="panel-heading">
+          <h2 id="error-card-title">Unable to inspect package</h2>
+          <span class="pill pill-error" id="error-code-badge"></span>
+        </div>
+        <p id="error-card-message"></p>
+        <p class="hint" id="error-card-hint"></p>
+      </section>
+
+      <div id="inspector-shell" class="inspector-shell" hidden>
+        <section class="stats-grid" aria-label="Package summary">
+          <article class="stat-card">
+            <span class="stat-label">Package format</span>
+            <strong class="stat-value" id="stat-format"></strong>
+            <span class="stat-detail" id="stat-file-size"></span>
+          </article>
+
+          <article class="stat-card">
+            <span class="stat-label">Decks &amp; presets</span>
+            <strong class="stat-value" id="stat-decks"></strong>
+            <span class="stat-detail" id="stat-presets"></span>
+          </article>
+
+          <article class="stat-card">
+            <span class="stat-label">Notes &amp; cards</span>
+            <strong class="stat-value" id="stat-notes-cards"></strong>
+            <span class="stat-detail" id="stat-editability"></span>
+          </article>
+
+          <article class="stat-card">
+            <span class="stat-label">Study history</span>
+            <strong class="stat-value" id="stat-study"></strong>
+            <span class="stat-detail" id="stat-revlog"></span>
+          </article>
+
+          <article class="stat-card">
+            <span class="stat-label">Media archive</span>
+            <strong class="stat-value" id="stat-media"></strong>
+            <span class="stat-detail" id="stat-media-refs"></span>
+          </article>
+        </section>
+
+        <section class="panel-card" aria-labelledby="decks-table-heading">
+          <div class="panel-heading">
+            <h2 id="decks-table-heading">Decks</h2>
+            <span class="hint" id="decks-count-hint"></span>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="decks-table-heading" class="table-wrapper">
+            <table class="responsive-table">
+              <caption class="visually-hidden">Decks contained in this Anki package</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Deck name</th>
+                  <th scope="col">Notes</th>
+                  <th scope="col">Cards</th>
+                </tr>
+              </thead>
+              <tbody id="decks-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel-card" aria-labelledby="notetypes-table-heading">
+          <div class="panel-heading">
+            <h2 id="notetypes-table-heading">Note types</h2>
+            <span class="hint" id="notetypes-count-hint"></span>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="notetypes-table-heading" class="table-wrapper">
+            <table class="responsive-table">
+              <caption class="visually-hidden">Note types and editability status</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Note type</th>
+                  <th scope="col">Kind</th>
+                  <th scope="col">Editor support</th>
+                  <th scope="col">Fields</th>
+                  <th scope="col">Notes</th>
+                  <th scope="col">Cards</th>
+                </tr>
+              </thead>
+              <tbody id="notetypes-table-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel-card" aria-labelledby="missing-media-heading">
+          <div class="panel-heading">
+            <h2 id="missing-media-heading">Missing media references</h2>
+            <span class="pill" id="missing-media-badge"></span>
+          </div>
+          <p id="missing-media-summary" class="hint"></p>
+
+          <div id="missing-media-filter-wrap" class="field" hidden>
+            <label for="missing-media-filter">Filter missing filenames</label>
+            <input
+              type="search"
+              id="missing-media-filter"
+              placeholder="Filter by filename or extension (e.g. .mp3, .png)"
+              autocomplete="off"
+            />
+          </div>
+
+          <ul id="missing-media-list" class="media-missing-list" hidden></ul>
+        </section>
+
+        <section class="panel-card" aria-labelledby="next-step-heading">
+          <h2 id="next-step-heading">Ready to edit notes?</h2>
+          <p>
+            Open the <a href="/anki-deck-editor/">Anki Deck Editor</a> to search notes, edit Basic or raw Cloze fields, and download an updated <code>.apkg</code>.
+          </p>
+          <div class="panel-card-actions">
+            <a class="button button-primary" href="/anki-deck-editor/">Go to Deck Editor</a>
+          </div>
+        </section>
+      </div>
+
+      <details class="package-help">
+        <summary>Why might a file fail inspection?</summary>
+        <p>
+          Collection backups (<code>.colpkg</code>) or non-ZIP files cannot be inspected as individual decks. Damaged SQLite tables, mismatched media indexes, or archives exceeding the 50 MiB browser limit will display an explicit reason above.
+        </p>
+      </details>
+    </main>
+
+    <footer class="site-footer">
+      <span>Anki Toolbox — client-side <code>.apkg</code> inspector</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/">Overview</a>
+        <a href="/anki-deck-editor/">Deck Editor</a>
+      </nav>
+    </footer>
+
+    <script type="module" src="/src/inspector/main.ts"></script>
+  </body>
+</html>

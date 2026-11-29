@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="description"
+      content="Search, edit Basic and Cloze cards, review all diffs, and export Anki .apkg decks privately in your browser."
+    />
+    <title>Anki Deck Editor | Edit Basic and Cloze Notes Locally</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+
+    <header class="masthead" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Anki Toolbox</span>
+        </a>
+
+        <div class="privacy">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span>Processing stays on your device</span>
+        </div>
+
+        <nav class="site-nav" aria-label="Primary">
+            <button
+              class="menu-button"
+              type="button"
+              popovertarget="site-menu"
+              popovertargetaction="toggle"
+              aria-controls="site-menu"
+              aria-expanded="false"
+            >
+              <span>Menu</span>
+            </button>
+            <ul id="site-menu" class="site-menu" popover="auto">
+              <li><a href="/">Overview</a></li>
+              <li><a href="/anki-deck-editor/" aria-current="page">Deck Editor</a></li>
+              <li><a href="/anki-deck-inspector/">Deck Inspector</a></li>
+            </ul>
+          </nav>
+      </div>
+    </header>
+
+    <main class="workstation" id="main-content" tabindex="-1">
+      <section class="library-hero library-hero-compact" id="drop-hero" aria-labelledby="editor-heading">
+        <div class="hero-content">
+          <div>
+            <h1 id="editor-heading">Anki Deck Editor</h1>
+            <p class="subtitle">
+              Search cards, edit Front, Back, or raw Cloze text in tab memory, and export one compatible <code>.apkg</code> file.
+            </p>
+          </div>
+          <div class="file-row">
+            <div class="file-field">
+              <label for="apkg-file">Open an Anki deck</label>
+              <input
+                type="file"
+                id="apkg-file"
+                name="apkg-file"
+                accept=".apkg,.colpkg"
+                aria-describedby="file-hint"
+              />
+              <p id="file-hint" class="file-hint">
+                Supports <code>.anki21b</code>, <code>.anki21</code>, and <code>.anki2</code> · up to 50 MiB · drag &amp; drop supported
+              </p>
+            </div>
+            <button type="button" id="clear-deck-btn" class="button button-quiet" hidden disabled>
+              Clear file
+            </button>
+          </div>
+        </div>
+
+        <aside class="hero-stat-panel" aria-label="What you can edit safely">
+          <h2>Safe local editing</h2>
+          <ul>
+            <li>Basic, Reversed, and Optional Reversed (with locked <code>Add Reverse</code>)</li>
+            <li>Raw Cloze editing (hidden text, context, and hints validated)</li>
+            <li>Original HTML, media tags, IDs, scheduling, and revlog preserved</li>
+          </ul>
+        </aside>
+      </section>
+
+      <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
+      <div id="form-error-announcer" class="visually-hidden" aria-live="polite"></div>
+
+      <div id="editor-shell" class="editor-shell" hidden>
+        <section class="toolbar-card" aria-label="Search and filter notes">
+          <div class="toolbar-meta">
+            <div class="meta-badges">
+              <span class="format-tag" id="deck-format-tag"></span>
+              <span class="pill pill-readonly" id="deck-counts-pill"></span>
+              <span class="pill pill-edited" id="deck-drafts-pill" hidden></span>
+              <span class="pill pill-error" id="deck-errors-pill" hidden></span>
+            </div>
+            <span class="hint" id="deck-file-meta"></span>
+          </div>
+
+          <form id="search-form" class="toolbar-form" novalidate>
+            <div class="field">
+              <label for="search-input">Search text or tags</label>
+              <input
+                type="search"
+                id="search-input"
+                name="query"
+                placeholder="Word, phrase, or tag:grammar"
+                autocomplete="off"
+              />
+            </div>
+
+            <div class="field">
+              <label for="deck-filter">Deck</label>
+              <select id="deck-filter" name="deckFilter">
+                <option value="">All decks</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="notetype-filter">Note type</label>
+              <select id="notetype-filter" name="notetypeFilter">
+                <option value="">All note types</option>
+              </select>
+            </div>
+
+            <div class="toolbar-actions">
+              <button type="submit" id="search-submit-btn" class="button button-primary button-small">
+                Search
+              </button>
+              <button type="button" id="reset-filters-btn" class="button button-outline button-small">
+                Reset
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <div class="editor-split">
+          <section class="note-list-panel" aria-labelledby="note-list-heading">
+            <div class="panel-heading">
+              <h2 id="note-list-heading">Notes</h2>
+              <span class="hint" id="search-results-summary"></span>
+            </div>
+
+            <p id="empty-search-msg" class="notice-box" hidden>
+              No notes match your search and filter criteria. Try clearing filters or searching another term.
+            </p>
+
+            <ul id="note-list" class="note-list" aria-label="Matching notes"></ul>
+
+            <div class="pagination-bar" id="pagination-bar" hidden>
+              <span id="page-indicator"></span>
+              <div class="pagination-buttons">
+                <button type="button" id="prev-page-btn" class="button button-outline button-small">
+                  Previous 50
+                </button>
+                <button type="button" id="next-page-btn" class="button button-outline button-small">
+                  Next 50
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section class="note-editor-panel" aria-labelledby="active-note-heading">
+            <div class="panel-heading">
+              <div>
+                <h2 id="active-note-heading">Select a note</h2>
+                <p class="hint" id="active-note-subtitle"></p>
+              </div>
+              <button type="button" id="undo-note-btn" class="button button-outline button-small" hidden disabled>
+                Undo note changes
+              </button>
+            </div>
+
+            <p id="no-note-selected" class="notice-box">
+              Choose any note from the list to inspect its fields and edit Basic or Cloze content.
+            </p>
+
+            <div id="note-detail-container" hidden>
+              <div class="meta-badges" id="active-note-badges"></div>
+
+              <p id="readonly-reason-box" class="notice-box" hidden></p>
+
+              <div id="note-fields-container" class="note-fields-stack"></div>
+
+              <section id="note-diff-preview" class="comparison" aria-labelledby="note-diff-heading" hidden>
+                <h3 id="note-diff-heading">Unsaved changes for this note</h3>
+                <div id="note-diff-list" class="diff-review-list"></div>
+              </section>
+            </div>
+          </section>
+        </div>
+
+        <section class="batch-bar" aria-label="Export modified deck">
+          <div class="batch-summary">
+            <strong id="batch-status-title">No unsaved edits</strong>
+            <span class="hint" id="batch-status-detail">
+              Downloading now returns an exact byte-for-byte copy of your original deck.
+            </span>
+          </div>
+
+          <div class="batch-actions">
+            <button type="button" id="export-noop-btn" class="button button-outline">
+              Download original copy
+            </button>
+            <button type="button" id="review-diffs-btn" class="button button-outline" disabled>
+              Review diffs (0)
+            </button>
+            <button type="button" id="export-batch-btn" class="button button-primary">
+              Download .apkg
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <details class="package-help">
+        <summary>Which notes can I edit here?</summary>
+        <p>
+          You can edit <strong>Front</strong> and <strong>Back</strong> on Basic, Basic (and reversed), and Basic (optional reversed) notes—including localized templates—while <strong>Add Reverse</strong> stays locked. Raw <strong>Cloze</strong> fields can be edited as long as deletion numbers, marker order, nesting, and card counts stay intact. Ambiguous or custom note types remain safely readable.
+        </p>
+      </details>
+    </main>
+
+    <dialog id="diff-dialog" closedby="any" aria-labelledby="diff-dialog-title">
+      <div class="dialog-header">
+        <h1 id="diff-dialog-title">Review all pending edits</h1>
+        <button type="button" class="button button-outline button-small" id="diff-dialog-close">
+          Close
+        </button>
+      </div>
+      <div class="dialog-body">
+        <p class="hint" id="diff-dialog-summary"></p>
+        <p id="diff-dialog-error-banner" class="notice-box" data-tone="error" hidden></p>
+        <div id="diff-dialog-list" class="diff-review-list"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="button button-outline" id="diff-dialog-cancel">
+          Keep editing
+        </button>
+        <button type="button" class="button button-primary" id="diff-dialog-export">
+          Download edited .apkg
+        </button>
+      </div>
+    </dialog>
+
+    <dialog id="replace-dialog" aria-labelledby="replace-dialog-title" aria-describedby="replace-dialog-desc">
+      <div class="dialog-header">
+        <h1 id="replace-dialog-title">Discard unsaved edits?</h1>
+      </div>
+      <div class="dialog-body">
+        <p id="replace-dialog-desc">
+          You have unsaved edits in this tab. Replacing or clearing the deck will discard those drafts.
+        </p>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="button button-outline" id="replace-keep-btn" autofocus>
+          Keep current drafts
+        </button>
+        <button type="button" class="button button-danger" id="replace-confirm-btn">
+          Discard drafts and continue
+        </button>
+      </div>
+    </dialog>
+
+    <footer class="site-footer">
+      <span>Anki Toolbox — client-side <code>.apkg</code> editor</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/">Overview</a>
+        <a href="/anki-deck-inspector/">Deck Inspector</a>
+      </nav>
+    </footer>
+
+    <script type="module" src="/src/editor/main.ts"></script>
+  </body>
+</html>

@@ -2,33 +2,60 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Open, inspect, and edit legacy and modern Anki APKG decks privately in your browser." />
-    <title>Anki Toolbox | Edit Anki decks</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="description"
+      content="Edit and inspect legacy and modern Anki APKG decks privately in your browser. Supports .anki21b, .anki21, and .anki2 with Basic and Cloze cards."
+    />
+    <title>Anki Toolbox | Private Browser Editor and Inspector for Anki Decks</title>
     <link rel="icon" href="data:," />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <header class="masthead">
-      <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        Anki Toolbox
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+
+    <header class="masthead" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Anki Toolbox</span>
+        </a>
+
+        <div class="privacy">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span>Processing stays on your device</span>
+        </div>
+
+        <nav class="site-nav" aria-label="Primary">
+            <button
+              class="menu-button"
+              type="button"
+              popovertarget="site-menu"
+              popovertargetaction="toggle"
+              aria-controls="site-menu"
+              aria-expanded="false"
+            >
+              <span>Menu</span>
+            </button>
+            <ul id="site-menu" class="site-menu" popover="auto">
+              <li><a href="/" aria-current="page">Overview</a></li>
+              <li><a href="/anki-deck-editor/">Deck Editor</a></li>
+              <li><a href="/anki-deck-inspector/">Deck Inspector</a></li>
+            </ul>
+          </nav>
       </div>
-      <span class="privacy"><span aria-hidden="true"></span> Processing stays on your device</span>
     </header>
 
-    <main class="workstation" id="workstation">
-      <section class="library-hero" aria-labelledby="package-heading">
+    <main class="workstation" id="main-content" tabindex="-1">
+      <section class="library-hero" aria-labelledby="hub-heading">
         <div class="hero-content">
-          <h1 id="package-heading">Edit your<br class="hero-break" /> Anki decks.</h1>
-          <p class="subtitle">Fix a note, check your media, and download a copy in the same format.</p>
-          <div class="file-row">
-            <div class="file-field">
-              <label for="apkg-file">Open an Anki deck</label>
-              <input type="file" id="apkg-file" name="apkg-file" accept=".apkg,.colpkg" aria-describedby="file-hint" />
-              <p id="file-hint" class="file-hint">Legacy and modern <code>.apkg</code> · up to 50 MiB</p>
-            </div>
-            <button type="button" id="cancel-btn" class="button button-quiet" hidden disabled>Clear file</button>
+          <h1 id="hub-heading">Fix and inspect<br class="hero-break" /> Anki decks locally.</h1>
+          <p class="subtitle">
+            Search cards, edit Basic and Cloze notes safely, and check missing media right in your browser. Your files and drafts never leave your device.
+          </p>
+          <div class="hero-actions">
+            <a class="button button-lime" href="/anki-deck-editor/">Open Deck Editor</a>
+            <a class="button button-quiet" href="/anki-deck-inspector/">Open Deck Inspector</a>
           </div>
         </div>
 
@@ -45,101 +72,69 @@
         </div>
       </section>
 
-      <p id="status-banner" class="status-banner" role="status"></p>
-
-      <div class="workbench" id="workbench" hidden>
-        <aside id="inspect-section" class="summary" aria-labelledby="inspect-heading">
-          <div class="panel-heading">
-            <h2 id="inspect-heading">Deck overview</h2>
-            <span class="format-tag" id="package-format"></span>
+      <section class="tool-grid" aria-label="Available tools">
+        <article class="panel-card">
+          <h2>Anki Deck Editor</h2>
+          <p>
+            Designed for language learners fixing typos, adding examples, or polishing Cloze hints without losing review history or breaking reverse cards.
+          </p>
+          <ul>
+            <li>Search card text and <code>tag:</code> labels in 50-note batches</li>
+            <li>Filter by deck and note type across localized templates</li>
+            <li>Edit Basic, Reversed, Optional Reversed, and raw Cloze notes</li>
+            <li>Review every diff in tab memory before exporting one <code>.apkg</code></li>
+          </ul>
+          <div class="panel-card-actions">
+            <a class="button button-primary" href="/anki-deck-editor/">Launch Deck Editor</a>
           </div>
-          <dl class="summary-list">
-            <div>
-              <dt>Decks</dt>
-              <dd id="sum-decks"></dd>
-            </div>
-            <div>
-              <dt>Notes and cards</dt>
-              <dd id="sum-notes-cards"></dd>
-            </div>
-            <div>
-              <dt>Study history</dt>
-              <dd id="sum-scheduling"></dd>
-            </div>
-            <div>
-              <dt>Deck presets</dt>
-              <dd id="sum-presets"></dd>
-            </div>
-            <div>
-              <dt>Media files</dt>
-              <dd id="sum-media"></dd>
-            </div>
-            <div>
-              <dt>Image and audio references</dt>
-              <dd id="sum-media-refs"></dd>
-            </div>
-          </dl>
-          <button type="button" id="export-noop-btn" class="button button-outline" disabled>Export without edits</button>
-        </aside>
+        </article>
 
-        <section id="edit-section" class="editor" aria-labelledby="edit-heading" hidden>
-          <div class="panel-heading">
-            <h2 id="edit-heading">Edit a note</h2>
+        <article class="panel-card">
+          <h2>Anki Deck Inspector</h2>
+          <p>
+            Audit any exported deck before sharing, importing, or editing. Spot missing image and audio assets or inspect corrupt archive errors in seconds.
+          </p>
+          <ul>
+            <li>Detect <code>.anki21b</code>, <code>.anki21</code>, and <code>.anki2</code> format versions</li>
+            <li>Break down decks, note types, card counts, and study history</li>
+            <li>List missing image and <code>[sound:...]</code> filenames referenced in fields</li>
+            <li>Explain why damaged or unsupported files cannot be opened</li>
+          </ul>
+          <div class="panel-card-actions">
+            <a class="button button-outline" href="/anki-deck-inspector/">Launch Deck Inspector</a>
           </div>
-          <p id="unsupported-summary" class="hint" hidden></p>
-          <p id="empty-editor" class="hint" hidden>This deck has no single-card Basic notes that can be edited here. You can still inspect it and export a copy.</p>
+        </article>
+      </section>
 
-          <form id="edit-form" novalidate>
-            <div class="field">
-              <label for="note-select">Note</label>
-              <select id="note-select" name="note-id"></select>
-            </div>
-
-            <div class="note-fields">
-              <div class="field">
-                <span class="field-label">Front <small>Read only</small></span>
-                <pre id="note-front" class="note-content"></pre>
-              </div>
-
-              <div class="field">
-                <label for="back-prefix">Back</label>
-                <textarea id="back-prefix" name="back-prefix" rows="3" autocomplete="off" aria-describedby="back-hint back-error"></textarea>
-                <span id="back-hint" class="hint">Enter plain text. Existing formatting and media are kept.</span>
-                <span id="back-error" class="error-text" role="alert" hidden></span>
-              </div>
-            </div>
-
-            <div id="suffix-group" class="field preserved" hidden>
-              <span class="field-label">Original formatting and media references</span>
-              <pre id="back-suffix" class="note-content"></pre>
-            </div>
-
-            <section class="comparison" aria-labelledby="comparison-heading">
-              <h3 id="comparison-heading">Compare the back</h3>
-              <div class="diff-section">
-                <div class="card-face card-before">
-                  <span class="card-caption">Before</span>
-                  <pre id="diff-before" class="note-content"></pre>
-                </div>
-                <div class="card-face card-after">
-                  <span class="card-caption">After</span>
-                  <pre id="diff-after" class="note-content"></pre>
-                </div>
-              </div>
-            </section>
-
-            <div class="export-actions">
-              <button type="submit" id="export-edit-btn" class="button button-primary">Download edited deck</button>
-            </div>
-          </form>
-        </section>
-      </div>
-
-      <details class="package-help">
-        <summary>Which files can I open?</summary>
-        <p>Open a deck exported from Anki as <strong>Anki Deck Package (.apkg)</strong>. Both legacy and modern packages are supported. To work with a collection backup, export the individual deck in Anki first.</p>
-      </details>
+      <section class="format-grid" aria-label="Compatibility and privacy guarantees">
+        <article class="format-card">
+          <h3>Native format round-trips</h3>
+          <p>
+            Reads and exports <code>.anki21b</code> (Schema 18 Zstd + Protobuf), <code>.anki21</code>, and <code>.anki2</code> in their original format, preserving note IDs, card IDs, scheduling, and revlog.
+          </p>
+        </article>
+        <article class="format-card">
+          <h3>Strict Cloze &amp; HTML safety</h3>
+          <p>
+            Validates deletion numbers, nesting, comma groups, and MathJax delimiters before writing. Preserves original HTML tags and embedded media names.
+          </p>
+        </article>
+        <article class="format-card">
+          <h3>Zero network uploads</h3>
+          <p>
+            The Web Worker and SQLite WebAssembly engine load only when you pick a file and process every byte strictly inside your browser tab.
+          </p>
+        </article>
+      </section>
     </main>
+
+    <footer class="site-footer">
+      <span>Anki Toolbox — client-side <code>.apkg</code> tools</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/anki-deck-editor/">Deck Editor</a>
+        <a href="/anki-deck-inspector/">Deck Inspector</a>
+      </nav>
+    </footer>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

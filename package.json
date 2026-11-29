@@ -10,7 +10,10 @@
     "typecheck": "tsc --noEmit",
     "verify:engine": "node scripts/verify_engine.mjs",
     "verify:fixtures": "node scripts/verify_fixtures.mjs",
-    "verify:compat": "node scripts/verify_compatibility_gate.mjs"
+    "verify:compat": "node scripts/verify_compatibility_gate.mjs",
+    "verify:browser": "node scripts/verify_browser_gate.mjs",
+    "verify:launch": "node scripts/verify_launch_pages.mjs",
+    "verify:all": "npm run typecheck && npm run build && npm run verify:fixtures && npm run verify:engine && npm run verify:compat && npm run verify:browser && npm run verify:launch"
   },
   "dependencies": {
     "ankipack": "0.3.1",
@@ -20,6 +23,7 @@
   },
   "devDependencies": {
     "@types/sql.js": "1.16.1",
+    "playwright": "^1.65.1",
     "typescript": "7.0.2",
     "vite": "8.4.0"
   }

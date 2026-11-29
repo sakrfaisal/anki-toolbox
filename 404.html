@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="robots" content="noindex" />
+    <meta
+      name="description"
+      content="Page not found on Anki Toolbox. Open the Anki Deck Editor or Anki Deck Inspector."
+    />
+    <title>Page Not Found | Anki Toolbox</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="masthead" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Anki Toolbox</span>
+        </a>
+
+        <div class="privacy">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span>Processing stays on your device</span>
+        </div>
+
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+            aria-expanded="false"
+          >
+            <span>Menu</span>
+          </button>
+          <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="/">Overview</a></li>
+            <li><a href="/anki-deck-editor/">Deck Editor</a></li>
+            <li><a href="/anki-deck-inspector/">Deck Inspector</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main class="workstation" id="main-content" tabindex="-1">
+      <section class="panel-card" aria-labelledby="not-found-heading">
+        <h1 id="not-found-heading">Page not found</h1>
+        <p>
+          The requested path does not exist on Anki Toolbox. Choose one of the local browser tools below:
+        </p>
+        <div class="panel-card-actions">
+          <a class="button button-primary" href="/anki-deck-editor/">Open Deck Editor</a>
+          <a class="button button-outline" href="/anki-deck-inspector/">Open Deck Inspector</a>
+          <a class="button button-outline" href="/">Back to Overview</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <span>Anki Toolbox — client-side <code>.apkg</code> tools</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/">Overview</a>
+        <a href="/anki-deck-editor/">Deck Editor</a>
+        <a href="/anki-deck-inspector/">Deck Inspector</a>
+      </nav>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
