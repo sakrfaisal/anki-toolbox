@@ -361,10 +361,13 @@ async function testScaleAndPagination(browser, label, mobile = false, tmpDownloa
     // Search + edit + download
     await page.fill("#search-input", "Scale");
     await page.click("#search-submit-btn");
-    await page.waitForSelector("#note-list .note-list-btn");
-    await page.locator("#note-list .note-list-btn").first().click();
-    await page.waitForSelector("#note-fields-container textarea");
+    await page.waitForSelector('#note-list:not([aria-busy="true"]) .note-list-btn');
+    await page.waitForFunction(() => {
+      const heading = document.getElementById("active-note-heading")?.textContent ?? "";
+      return /^Note \d+/.test(heading);
+    });
     const ta = page.locator("#note-fields-container textarea").first();
+    await ta.waitFor({ state: "visible" });
     const prevVal = await ta.inputValue();
     await ta.fill(`${prevVal} [scale-ok]`);
     await page.waitForSelector("#deck-drafts-pill:not([hidden])");

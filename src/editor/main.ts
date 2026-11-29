@@ -126,6 +126,9 @@ const state: EditorState = {
 let validateTimer: ReturnType<typeof setTimeout> | null = null;
 let announceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingReplaceAction: (() => void) | null = null;
+let searchSeq = 0;
+let noteSeq = 0;
+let validateSeq = 0;
 
 function setStatus(message: string, tone: "info" | "error" = "info"): void {
   statusBanner.textContent = message;
@@ -226,6 +229,10 @@ function updateBatchControls(): void {
   reviewDiffsBtn.textContent = `Review diffs (${editedNotesCount})`;
   exportBatchBtn.textContent =
     editedNotesCount > 0 ? `Download .apkg (${editedNotesCount})` : "Download .apkg";
+
+  const totalPages = Math.max(1, Math.ceil(state.totalMatches / PAGE_SIZE));
+  prevPageBtn.disabled = !hasDeck || state.busy || state.page <= 0;
+  nextPageBtn.disabled = !hasDeck || state.busy || state.page + 1 >= totalPages;
 
   if (state.activeNote) {
     const activeDirty = noteHasDraft(state.activeNote.noteId);
@@ -574,6 +581,7 @@ function syncActiveFieldErrors(): void {
 
 async function runBatchValidation(announceErrors: boolean): Promise<void> {
   if (!state.inspection) return;
+  const seq = ++validateSeq;
   const edits = buildBatchEdits();
   if (edits.length === 0) {
     state.fieldErrors = [];
@@ -590,6 +598,7 @@ async function runBatchValidation(announceErrors: boolean): Promise<void> {
 
   try {
     const result = await client.validateBatch(edits);
+    if (seq !== validateSeq) return;
     state.fieldErrors = result.fieldErrors;
     state.diffs = result.diffs;
     syncActiveFieldErrors();
@@ -600,12 +609,15 @@ async function runBatchValidation(announceErrors: boolean): Promise<void> {
       announceErrorPolitely(result.fieldErrors[0].message);
     }
   } catch (err) {
+    if (seq !== validateSeq) return;
     if (err instanceof WorkerClientError && err.code !== "CANCELLED") {
       setStatus(err.message, "error");
     }
   } finally {
-    state.validating = false;
-    updateBatchControls();
+    if (seq === validateSeq) {
+      state.validating = false;
+      updateBatchControls();
+    }
   }
 }
 
@@ -644,13 +656,16 @@ function onFieldEdited(
 
 async function loadNote(noteId: number): Promise<void> {
   if (!state.inspection) return;
+  const seq = ++noteSeq;
   try {
     const detail = await client.getNote(noteId);
+    if (seq !== noteSeq) return;
     state.activeNoteId = detail.noteId;
     state.activeNote = detail;
     renderNoteList();
     renderActiveNote();
   } catch (err) {
+    if (seq !== noteSeq) return;
     if (err instanceof WorkerClientError && err.code !== "CANCELLED") {
       setStatus(err.message, "error");
     }
@@ -659,8 +674,10 @@ async function loadNote(noteId: number): Promise<void> {
 
 async function runSearch(page = 0): Promise<void> {
   if (!state.inspection) return;
+  const seq = ++searchSeq;
   state.page = page;
   state.busy = true;
+  noteList.setAttribute("aria-busy", "true");
   updateBatchControls();
 
   try {
@@ -671,6 +688,7 @@ async function runSearch(page = 0): Promise<void> {
       page: state.page,
       pageSize: PAGE_SIZE,
     });
+    if (seq !== searchSeq) return;
     state.totalMatches = res.totalMatches;
     state.items = res.items;
 
@@ -679,19 +697,30 @@ async function runSearch(page = 0): Promise<void> {
       await loadNote(res.items[0].noteId);
     } else {
       renderNoteList();
+      if (res.items.length === 0 && !state.activeNote) {
+        renderActiveNote();
+      }
     }
   } catch (err) {
+    if (seq !== searchSeq) return;
     if (err instanceof WorkerClientError && err.code !== "CANCELLED") {
       setStatus(err.message, "error");
     }
   } finally {
-    state.busy = false;
-    updateBatchControls();
+    if (seq === searchSeq) {
+      state.busy = false;
+      noteList.removeAttribute("aria-busy");
+      updateBatchControls();
+    }
   }
 }
 
 function resetDeckState(message: string): void {
   if (validateTimer) clearTimeout(validateTimer);
+  searchSeq++;
+  noteSeq++;
+  validateSeq++;
+  noteList.removeAttribute("aria-busy");
   client.terminate();
   state.inspection = null;
   state.query = "";
@@ -729,6 +758,10 @@ async function openPackageFile(file: File): Promise<void> {
   }
 
   if (validateTimer) clearTimeout(validateTimer);
+  searchSeq++;
+  noteSeq++;
+  validateSeq++;
+  noteList.removeAttribute("aria-busy");
   client.terminate();
   state.inspection = null;
   state.drafts.clear();
@@ -760,12 +793,6 @@ async function openPackageFile(file: File): Promise<void> {
 
     renderFilterOptions(inspection);
     await runSearch(0);
-
-    if (state.items.length > 0) {
-      await loadNote(state.items[0].noteId);
-    } else {
-      renderActiveNote();
-    }
 
     setStatus(
       `Loaded "${inspection.fileName}" with ${formatCount(inspection.noteCount, "note")} across ${formatCount(inspection.deckCount, "deck")}.`,

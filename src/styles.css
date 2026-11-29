@@ -1255,7 +1255,8 @@ dialog::backdrop {
   gap: 1rem;
 }
 
-.dialog-header h1 {
+.dialog-header h1,
+.dialog-header h2 {
   font-size: 1.25rem;
   line-height: 1.2;
   letter-spacing: -0.025em;

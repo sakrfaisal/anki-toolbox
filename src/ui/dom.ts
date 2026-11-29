@@ -150,9 +150,14 @@ export function setupResponsiveNav(header: HTMLElement | null): void {
   };
 
   if (typeof ResizeObserver !== "undefined") {
+    let scheduledRaf = 0;
     const observer = new ResizeObserver(() => {
       if (header.classList.contains("is-wide") || header.clientWidth > lastMeasuredWidth) {
-        updateLayout();
+        if (scheduledRaf) return;
+        scheduledRaf = requestAnimationFrame(() => {
+          scheduledRaf = 0;
+          updateLayout();
+        });
       } else {
         lastMeasuredWidth = header.clientWidth;
       }
