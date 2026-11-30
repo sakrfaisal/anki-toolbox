@@ -23,6 +23,68 @@ export function formatPackageFormat(format: PackageFormat): string {
   }
 }
 
+export function formatPackageFormatFriendly(format: PackageFormat): string {
+  switch (format) {
+    case "anki21b":
+      return "Supported modern deck";
+    case "anki21":
+      return "Supported standard deck";
+    case "anki2":
+      return "Supported classic deck";
+  }
+}
+
+export function formatPackageFormatDetail(format: PackageFormat): string {
+  switch (format) {
+    case "anki21b":
+      return "Anki 23.10+ · preserves review history";
+    case "anki21":
+      return "Anki 2.1 · preserves review history";
+    case "anki2":
+      return "Classic Anki · preserves review history";
+  }
+}
+
+export interface TechnicalFormatInfo {
+  extension: string;
+  schema: string;
+  storage: string;
+  summary: string;
+  nextStep: string;
+}
+
+export function formatPackageFormatTechnical(format: PackageFormat): TechnicalFormatInfo {
+  switch (format) {
+    case "anki21b":
+      return {
+        extension: ".anki21b",
+        schema: "Schema 18",
+        storage: "Zstd compression + Protobuf media index",
+        summary: "Modern (.anki21b · Schema 18)",
+        nextStep:
+          "Exported decks stay in .anki21b format with all note IDs, card IDs, and review history preserved.",
+      };
+    case "anki21":
+      return {
+        extension: ".anki21",
+        schema: "Schema 11",
+        storage: "SQLite + JSON media index",
+        summary: "Legacy (.anki21 · Schema 11)",
+        nextStep:
+          "Exported decks stay in .anki21 format so older and newer Anki versions can re-import them cleanly.",
+      };
+    case "anki2":
+      return {
+        extension: ".anki2",
+        schema: "Schema 11",
+        storage: "Classic SQLite + JSON media index",
+        summary: "Classic (.anki2 · Schema 11)",
+        nextStep:
+          "Exported decks stay in classic .anki2 format with scheduling and review history preserved.",
+      };
+  }
+}
+
 export function formatEligibilityLabel(eligibility: NoteEligibility): string {
   switch (eligibility) {
     case "basic":
@@ -33,16 +95,56 @@ export function formatEligibilityLabel(eligibility: NoteEligibility): string {
       return "Basic (optional reversed)";
     case "cloze":
       return "Cloze";
+    case "custom":
+      return "Custom";
     case "readonly":
       return "Read-only";
   }
 }
 
-export function triggerApkgDownload(bytes: Uint8Array, fileName: string): void {
+/**
+ * Updates a custom file-picker display label and CTA so handoff, sample, and
+ * drag-and-drop loads never leave the UI showing "No file chosen".
+ */
+export function setSelectedFileIndicator(
+  fileInput: HTMLInputElement | null,
+  nameEl: HTMLElement | null,
+  ctaEl: HTMLElement | null,
+  file: File | null,
+  idleCta = "Choose .apkg file"
+): void {
+  if (nameEl) {
+    nameEl.textContent = file ? file.name : "No file selected";
+    nameEl.title = file?.name ?? "";
+    nameEl.dataset.hasFile = file ? "true" : "false";
+  }
+  if (ctaEl) {
+    ctaEl.textContent = file ? "Change file" : idleCta;
+  }
+  if (fileInput) {
+    if (!file) {
+      fileInput.value = "";
+    } else if (typeof DataTransfer !== "undefined") {
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        fileInput.files = dt.files;
+      } catch {
+        // Some browsers disallow programmatic assignment to input.files; label still shows filename.
+      }
+    }
+  }
+}
+
+export function triggerFileDownload(
+  bytes: Uint8Array,
+  fileName: string,
+  mimeType = "application/octet-stream"
+): void {
   const safeBytes = new Uint8Array(bytes.byteLength);
   safeBytes.set(bytes);
   const blob = new Blob([safeBytes.buffer], {
-    type: "application/octet-stream",
+    type: mimeType,
   });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
@@ -55,6 +157,10 @@ export function triggerApkgDownload(bytes: Uint8Array, fileName: string): void {
     anchor.remove();
     URL.revokeObjectURL(url);
   }, 1500);
+}
+
+export function triggerApkgDownload(bytes: Uint8Array, fileName: string): void {
+  triggerFileDownload(bytes, fileName, "application/octet-stream");
 }
 
 /**
@@ -221,4 +327,65 @@ export function bindDropTarget(
       onFile(file);
     }
   });
+}
+
+/**
+ * Enables page-wide `.apkg` drag-and-drop with an accessible backdrop overlay,
+ * yielding cleanly if an inner dropzone already handled the drop (`event.defaultPrevented`).
+ */
+export function setupWindowDropTarget(onFile: (file: File) => void): void {
+  let dragDepth = 0;
+  let overlay: HTMLDivElement | null = null;
+
+  const hasFiles = (event: DragEvent): boolean =>
+    Boolean(event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes("Files"));
+
+  const ensureOverlay = (): HTMLDivElement => {
+    if (overlay) return overlay;
+    overlay = document.createElement("div");
+    overlay.className = "window-drop-overlay";
+    overlay.setAttribute("aria-hidden", "true");
+    const box = document.createElement("div");
+    box.className = "window-drop-box";
+    box.textContent = "Drop your .apkg file anywhere to open locally";
+    overlay.append(box);
+    document.body.append(overlay);
+    return overlay;
+  };
+
+  const hideOverlay = () => {
+    dragDepth = 0;
+    overlay?.classList.remove("is-visible");
+  };
+
+  window.addEventListener("dragenter", (event) => {
+    if (!hasFiles(event)) return;
+    dragDepth++;
+    ensureOverlay().classList.add("is-visible");
+  });
+
+  window.addEventListener("dragover", (event) => {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+  });
+
+  window.addEventListener("dragleave", (event) => {
+    if (!hasFiles(event)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      hideOverlay();
+    }
+  });
+
+  window.addEventListener("drop", (event) => {
+    hideOverlay();
+    if (event.defaultPrevented) return;
+    const file = event.dataTransfer?.files?.[0];
+    if (file) {
+      event.preventDefault();
+      onFile(file);
+    }
+  });
+
+  window.addEventListener("blur", hideOverlay);
 }

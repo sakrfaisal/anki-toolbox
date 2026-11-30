@@ -4,3 +4,4 @@ dist
 fixtures
 .tmp-test
 __pycache__
+.playwright-cli

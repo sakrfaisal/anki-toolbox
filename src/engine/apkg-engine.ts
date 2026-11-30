@@ -3,18 +3,22 @@ import { Collection, AnkipackError } from "ankipack";
 import type { SqlJsStatic } from "sql.js";
 import {
   extractFieldMediaRefs,
+  extractFieldSoundRefs,
   fieldChecksum,
   fieldIsEmpty,
   stripHtmlPreservingMediaFilenames,
   validateFieldStringSafety,
 } from "./anki-text.ts";
 import { validateClozeEdit } from "./cloze.ts";
+import type { DeckDiffSnapshot } from "./deck-diff.ts";
 import { PACKAGE_LIMITS } from "./limits.ts";
 import {
   classifyNotetype,
   evaluateNoteEligibility,
   expectedBasicCardOrds,
+  validateCustomNoteTopology,
   type NotetypeClassification,
+  type NotetypeTemplateInfo,
 } from "./notetypes.ts";
 import { decodeMediaEntries, decodePackageMetaVersion } from "./protobuf.ts";
 import {
@@ -22,9 +26,15 @@ import {
   EngineError,
   type BatchNoteEdit,
   type BatchValidationResult,
+  type BulkReplacePreviewResult,
+  type BulkReplaceRequest,
+  type CardStateBreakdown,
   type DeckSummary,
+  type DuplicateGroup,
   type ExportResult,
   type FieldEditError,
+  type MediaFileResult,
+  type MediaFileSizeItem,
   type MediaRefSummary,
   type NoteCardSummary,
   type NoteDetail,
@@ -32,9 +42,14 @@ import {
   type NoteEligibility,
   type NoteFieldDetail,
   type NoteListItem,
+  type NoteSoundRef,
   type NotetypeSummary,
   type PackageFormat,
   type PackageInspection,
+  type SearchQuickFilter,
+  type TableExportFormat,
+  type TableExportOptions,
+  type TableExportResult,
 } from "./types.ts";
 import {
   decompressZstdBounded,
@@ -46,6 +61,12 @@ export { decompressZstdBounded, zstdRawFrame } from "./zstd.ts";
 
 type CollectionMember = "collection.anki2" | "collection.anki21" | "collection.anki21b";
 type ArchiveEntries = Record<string, Uint8Array>;
+
+interface MediaZipEntry {
+  zipKey: string;
+  isZstd: boolean;
+  byteLength: number;
+}
 
 interface InternalNoteRecord {
   noteId: number;
@@ -65,20 +86,79 @@ interface InternalNoteRecord {
   lockedFieldIndices: Set<number>;
   lockReasons: Record<number, string>;
   fieldNames: string[];
+  templates: NotetypeTemplateInfo[];
   cards: NoteCardSummary[];
   cardOrds: number[];
   hasReviewedCard: boolean;
+  hasMedia: boolean;
+  isDuplicate: boolean;
   previewFront: string;
   previewBackOrText: string;
   searchCorpus: string;
+}
+
+export interface OpenSessionOptions {
+  retainSourceBytes?: boolean;
 }
 
 export interface SearchParams {
   query?: string;
   deckFilter?: string;
   notetypeFilter?: string;
+  quickFilter?: SearchQuickFilter;
+  onlyNoteIds?: readonly number[];
+  currentDrafts?: readonly BatchNoteEdit[];
   page?: number;
   pageSize?: number;
+}
+
+function buildDraftMap(
+  edits?: readonly BatchNoteEdit[]
+): Map<number, Map<number, string>> {
+  const draftMap = new Map<number, Map<number, string>>();
+  if (!edits || edits.length === 0) return draftMap;
+  for (const draft of edits) {
+    if (draft.fieldIndex === undefined) continue;
+    let fMap = draftMap.get(draft.noteId);
+    if (!fMap) {
+      fMap = new Map();
+      draftMap.set(draft.noteId, fMap);
+    }
+    fMap.set(draft.fieldIndex, draft.newValue);
+  }
+  return draftMap;
+}
+
+function getEffectiveNoteView(
+  note: InternalNoteRecord,
+  draftFields?: ReadonlyMap<number, string>
+): { previewFront: string; previewBackOrText: string; searchCorpus: string } {
+  if (!draftFields || draftFields.size === 0) {
+    return {
+      previewFront: note.previewFront,
+      previewBackOrText: note.previewBackOrText,
+      searchCorpus: note.searchCorpus,
+    };
+  }
+  const fields = note.fields.map((val, idx) => draftFields.get(idx) ?? val);
+  const strippedFields = fields.map((f) =>
+    stripHtmlPreservingMediaFilenames(f).replace(/\s+/g, " ").trim()
+  );
+  const previewFront = strippedFields[0] || fields[0] || "";
+  const previewBackOrText =
+    note.eligibility === "cloze"
+      ? strippedFields[1] || fields[0] || ""
+      : strippedFields[1] || fields[1] || strippedFields[0] || "";
+  const searchCorpus = [
+    ...fields,
+    ...strippedFields,
+    note.tags.join(" "),
+    note.notetypeName,
+    note.deckName,
+  ]
+    .join("\n")
+    .toLowerCase();
+  return { previewFront, previewBackOrText, searchCorpus };
 }
 
 export interface SearchResult {
@@ -91,7 +171,7 @@ export interface SearchResult {
 function inspectMediaReferences(
   fieldsList: readonly string[],
   mediaNames: readonly string[]
-): MediaRefSummary {
+): MediaRefSummary & { referencedSet: Set<string> } {
   const normalizedAvailable = new Set<string>();
   for (const name of mediaNames) {
     normalizedAvailable.add(name.normalize("NFC"));
@@ -118,6 +198,7 @@ function inspectMediaReferences(
     referencedCount: referenced.size,
     availableCount,
     missingNames: missingNames.sort(),
+    referencedSet: referenced,
   };
 }
 
@@ -226,7 +307,11 @@ function memberToFormat(member: CollectionMember): PackageFormat {
 function checkModernEntriesAndExtractMediaNames(
   entries: ArchiveEntries,
   mediaKeys: string[]
-): { rawSqliteBytes: Uint8Array; mediaNames: string[] } {
+): {
+  rawSqliteBytes: Uint8Array;
+  mediaNames: string[];
+  mediaIndexMap: Map<string, MediaZipEntry>;
+} {
   const mediaIndex = entries.media;
   if (!mediaIndex?.byteLength) {
     throw new EngineError("CORRUPT_PACKAGE", "Missing required modern media index.");
@@ -252,6 +337,7 @@ function checkModernEntriesAndExtractMediaNames(
   const availableKeys = new Set(mediaKeys);
   const usedKeys = new Set<string>();
   const mediaNames: string[] = [];
+  const mediaIndexMap = new Map<string, MediaZipEntry>();
 
   for (let i = 0; i < decodedEntries.length; i++) {
     const entry = decodedEntries[i];
@@ -260,11 +346,12 @@ function checkModernEntriesAndExtractMediaNames(
       throw new EngineError("CORRUPT_PACKAGE", "Archive media entries do not match their index.");
     }
     usedKeys.add(zipKey);
-    totalInnerBytes += decompressZstdBounded(
+    const uncompressedLen = decompressZstdBounded(
       entries[zipKey],
       PACKAGE_LIMITS.maxMediaFileBytes,
       `media entry ${zipKey}`
     );
+    totalInnerBytes += uncompressedLen;
     if (totalInnerBytes > PACKAGE_LIMITS.maxExpandedBytes) {
       throw new EngineError(
         "EXPANDED_TOO_LARGE",
@@ -272,16 +359,24 @@ function checkModernEntriesAndExtractMediaNames(
       );
     }
     mediaNames.push(entry.name);
+    mediaIndexMap.set(entry.name.normalize("NFC"), {
+      zipKey,
+      isZstd: true,
+      byteLength: uncompressedLen,
+    });
   }
 
-  return { rawSqliteBytes, mediaNames };
+  return { rawSqliteBytes, mediaNames, mediaIndexMap };
 }
 
 function checkLegacyEntriesAndExtractMediaNames(
   entries: ArchiveEntries,
   member: CollectionMember,
   mediaKeys: string[]
-): string[] {
+): {
+  mediaNames: string[];
+  mediaIndexMap: Map<string, MediaZipEntry>;
+} {
   if (
     entries[member].length > PACKAGE_LIMITS.maxCollectionBytes ||
     (entries.media?.length ?? 0) > PACKAGE_LIMITS.maxMediaIndexBytes ||
@@ -308,6 +403,7 @@ function checkLegacyEntriesAndExtractMediaNames(
     );
   }
   const filenames = new Set<string>();
+  const mediaIndexMap = new Map<string, MediaZipEntry>();
   const indexedFiles = Object.entries(index);
   const available = new Set(mediaKeys);
   for (const [key, filename] of indexedFiles) {
@@ -318,11 +414,16 @@ function checkLegacyEntriesAndExtractMediaNames(
       );
     }
     filenames.add(filename);
+    mediaIndexMap.set(filename.normalize("NFC"), {
+      zipKey: key,
+      isZstd: false,
+      byteLength: entries[key].byteLength,
+    });
   }
   if (indexedFiles.length !== available.size || filenames.size !== available.size) {
     throw new EngineError("CORRUPT_PACKAGE", "Legacy media entries do not match their index.");
   }
-  return Array.from(filenames);
+  return { mediaNames: Array.from(filenames), mediaIndexMap };
 }
 
 function validateRawSqliteSafety(
@@ -387,30 +488,43 @@ export class ApkgSession {
   private readonly member: CollectionMember;
   private readonly format: PackageFormat;
   private readonly inspection: PackageInspection;
+  private readonly mediaIndex: Map<string, MediaZipEntry>;
   private readonly noteRecords: InternalNoteRecord[];
   private readonly noteById: Map<number, InternalNoteRecord>;
+  private readonly mediaCache = new Map<string, Uint8Array>();
+  private mediaCacheBytes = 0;
+  private static readonly MAX_MEDIA_CACHE_ENTRIES = 32;
+  private static readonly MAX_MEDIA_CACHE_BYTES = 16 * 1024 * 1024;
 
   private constructor(
     fileName: string,
+    fileSizeBytes: number,
     sourceBytes: Uint8Array,
     SQL: SqlJsStatic,
     member: CollectionMember,
     format: PackageFormat,
     collection: Collection,
-    mediaNames: string[]
+    mediaNames: string[],
+    mediaIndex: Map<string, MediaZipEntry>
   ) {
     this.fileName = fileName;
-    this.fileSizeBytes = sourceBytes.byteLength;
+    this.fileSizeBytes = fileSizeBytes;
     this.sourceBytes = sourceBytes;
     this.SQL = SQL;
     this.member = member;
     this.format = format;
+    this.mediaIndex = mediaIndex;
     this.noteRecords = [];
     this.noteById = new Map();
     this.inspection = this.buildIndexAndInspection(collection, mediaNames);
   }
 
-  static open(bytes: Uint8Array, fileName: string, SQL: SqlJsStatic): ApkgSession {
+  static open(
+    bytes: Uint8Array,
+    fileName: string,
+    SQL: SqlJsStatic,
+    options?: OpenSessionOptions
+  ): ApkgSession {
     const entries = readApkgEntries(bytes, fileName);
     const member = collectionMember(entries);
     const format = memberToFormat(member);
@@ -418,14 +532,18 @@ export class ApkgSession {
 
     let rawSqliteBytes: Uint8Array;
     let mediaNames: string[];
+    let mediaIndexMap: Map<string, MediaZipEntry>;
 
     if (format === "anki21b") {
       const checked = checkModernEntriesAndExtractMediaNames(entries, mediaKeys);
       rawSqliteBytes = checked.rawSqliteBytes;
       mediaNames = checked.mediaNames;
+      mediaIndexMap = checked.mediaIndexMap;
     } else {
       rawSqliteBytes = entries[member];
-      mediaNames = checkLegacyEntriesAndExtractMediaNames(entries, member, mediaKeys);
+      const legacy = checkLegacyEntriesAndExtractMediaNames(entries, member, mediaKeys);
+      mediaNames = legacy.mediaNames;
+      mediaIndexMap = legacy.mediaIndexMap;
     }
 
     validateRawSqliteSafety(rawSqliteBytes, format === "anki21b" ? 18 : 11, SQL);
@@ -442,15 +560,18 @@ export class ApkgSession {
     const miniZip = zipSync(miniEntries, { level: 0 });
     const collection = openCollectionOrThrow(miniZip, SQL);
 
-    const immutableCopy = new Uint8Array(bytes);
+    const retainSourceBytes = options?.retainSourceBytes ?? true;
+    const sourceBytes = retainSourceBytes ? new Uint8Array(bytes) : new Uint8Array(0);
     return new ApkgSession(
       fileName,
-      immutableCopy,
+      bytes.byteLength,
+      sourceBytes,
       SQL,
       member,
       format,
       collection,
-      mediaNames
+      mediaNames,
+      mediaIndexMap
     );
   }
 
@@ -458,24 +579,70 @@ export class ApkgSession {
     return this.inspection;
   }
 
-  search(params: SearchParams = {}): SearchResult {
+  extractDiffSnapshot(): DeckDiffSnapshot {
+    return {
+      fileName: this.fileName,
+      fileSizeBytes: this.fileSizeBytes,
+      format: this.format,
+      noteCount: this.inspection.noteCount,
+      cardCount: this.inspection.cardCount,
+      deckNames: [...this.inspection.deckNames],
+      notetypeNames: this.inspection.notetypes.map((n) => n.name),
+      mediaNames: Array.from(this.mediaIndex.keys()).sort(),
+      notes: this.noteRecords.map((note) => ({
+        noteId: note.noteId,
+        guid: note.guid,
+        deckName: note.deckName,
+        notetypeName: note.notetypeName,
+        fieldNames: [...note.fieldNames],
+        fields: [...note.fields],
+        tags: [...note.tags],
+        previewFront: note.previewFront,
+        previewBackOrText: note.previewBackOrText,
+      })),
+    };
+  }
+
+  private filterNotes(
+    params: {
+      query?: string;
+      deckFilter?: string;
+      notetypeFilter?: string;
+      quickFilter?: SearchQuickFilter;
+      onlyNoteIds?: readonly number[];
+    },
+    draftMap?: ReadonlyMap<number, ReadonlyMap<number, string>>
+  ): InternalNoteRecord[] {
     const query = (params.query ?? "").trim();
     const deckFilter = params.deckFilter?.trim() || undefined;
     const notetypeFilter = params.notetypeFilter?.trim() || undefined;
-    const rawPage = params.page ?? 0;
-    const pageSize = Math.max(1, Math.min(200, Math.floor(params.pageSize ?? 50)));
-
+    const quickFilter = params.quickFilter ?? "all";
+    const allowedIds = params.onlyNoteIds ? new Set<number>(params.onlyNoteIds) : null;
     const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
 
-    const matched: NoteListItem[] = [];
+    const matched: InternalNoteRecord[] = [];
     for (const note of this.noteRecords) {
-      if (deckFilter && !note.cards.some((c) => c.deckName === deckFilter) && note.deckName !== deckFilter) {
+      if (allowedIds && !allowedIds.has(note.noteId)) continue;
+      if (
+        deckFilter &&
+        !note.cards.some((c) => c.deckName === deckFilter) &&
+        note.deckName !== deckFilter
+      ) {
         continue;
       }
-      if (notetypeFilter && note.notetypeName !== notetypeFilter) {
-        continue;
-      }
+      if (notetypeFilter && note.notetypeName !== notetypeFilter) continue;
+      if (quickFilter === "editable" && note.eligibility === "readonly") continue;
+      if (quickFilter === "readonly" && note.eligibility !== "readonly") continue;
+      if (quickFilter === "cloze" && note.eligibility !== "cloze") continue;
+      if (quickFilter === "media" && !note.hasMedia) continue;
+      if (quickFilter === "duplicates" && !note.isDuplicate) continue;
+
       if (tokens.length > 0) {
+        const draftFields = draftMap?.get(note.noteId);
+        const searchCorpus =
+          draftFields && draftFields.size > 0
+            ? getEffectiveNoteView(note, draftFields).searchCorpus
+            : note.searchCorpus;
         let allMatch = true;
         for (const token of tokens) {
           const lower = token.toLowerCase();
@@ -489,7 +656,7 @@ export class ApkgSession {
               allMatch = false;
               break;
             }
-          } else if (!note.searchCorpus.includes(lower)) {
+          } else if (!searchCorpus.includes(lower)) {
             allMatch = false;
             break;
           }
@@ -497,22 +664,18 @@ export class ApkgSession {
         if (!allMatch) continue;
       }
 
-      matched.push({
-        noteId: note.noteId,
-        guid: note.guid,
-        deckName: note.deckName,
-        notetypeId: note.mid,
-        notetypeName: note.notetypeName,
-        eligibility: note.eligibility,
-        ...(note.readonlyReason ? { readonlyReason: note.readonlyReason } : {}),
-        previewFront: note.previewFront,
-        previewBackOrText: note.previewBackOrText,
-        tags: [...note.tags],
-        hasReviewedCard: note.hasReviewedCard,
-      });
+      matched.push(note);
     }
+    return matched;
+  }
 
-    const totalMatches = matched.length;
+  search(params: SearchParams = {}): SearchResult {
+    const rawPage = params.page ?? 0;
+    const pageSize = Math.max(1, Math.min(200, Math.floor(params.pageSize ?? 50)));
+    const draftMap = buildDraftMap(params.currentDrafts);
+
+    const matchedNotes = this.filterNotes(params, draftMap);
+    const totalMatches = matchedNotes.length;
     if (!Number.isFinite(rawPage) || rawPage < 0) {
       return { totalMatches, page: rawPage, pageSize, items: [] };
     }
@@ -522,11 +685,183 @@ export class ApkgSession {
       return { totalMatches, page, pageSize, items: [] };
     }
 
+    const items: NoteListItem[] = matchedNotes
+      .slice(start, start + pageSize)
+      .map((note) => {
+        const view = getEffectiveNoteView(note, draftMap.get(note.noteId));
+        return {
+          noteId: note.noteId,
+          guid: note.guid,
+          deckName: note.deckName,
+          notetypeId: note.mid,
+          notetypeName: note.notetypeName,
+          eligibility: note.eligibility,
+          ...(note.readonlyReason ? { readonlyReason: note.readonlyReason } : {}),
+          previewFront: view.previewFront,
+          previewBackOrText: view.previewBackOrText,
+          tags: [...note.tags],
+          hasReviewedCard: note.hasReviewedCard,
+          hasMedia: note.hasMedia,
+          isDuplicate: note.isDuplicate,
+        };
+      });
+
     return {
       totalMatches,
       page,
       pageSize,
-      items: matched.slice(start, start + pageSize),
+      items,
+    };
+  }
+
+  previewBulkReplace(params: BulkReplaceRequest): BulkReplacePreviewResult {
+    const emptyResult = (error: string): BulkReplacePreviewResult => ({
+      valid: false,
+      error,
+      matchedNotesCount: 0,
+      matchedFieldsCount: 0,
+      skippedReadonlyCount: 0,
+      validationErrors: [],
+      sampleDiffs: [],
+      proposedEdits: [],
+    });
+
+    if (!params.find) {
+      return emptyResult("Enter text or a pattern to find.");
+    }
+
+    let matcher: RegExp;
+    const flags = params.matchCase ? "g" : "gi";
+    try {
+      if (params.useRegex) {
+        matcher = new RegExp(params.find, flags);
+      } else {
+        const escaped = params.find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pattern = params.wholeWord ? `\\b${escaped}\\b` : escaped;
+        matcher = new RegExp(pattern, flags);
+      }
+    } catch (err) {
+      return emptyResult(
+        err instanceof Error ? `Invalid regular expression: ${err.message}` : "Invalid pattern."
+      );
+    }
+
+    if (matcher.test("")) {
+      return emptyResult("Pattern must not match empty text.");
+    }
+
+    const draftMap = buildDraftMap(params.currentDrafts);
+    const candidates =
+      params.scope === "filtered"
+        ? this.filterNotes(
+            {
+              query: params.query,
+              deckFilter: params.deckFilter,
+              notetypeFilter: params.notetypeFilter,
+              quickFilter: params.quickFilter,
+              onlyNoteIds: params.onlyNoteIds,
+            },
+            draftMap
+          )
+        : this.noteRecords;
+
+    const proposedEdits: BatchNoteEdit[] = [];
+    const revertedTargets: { noteId: number; fieldIndex: number }[] = [];
+    const proposedKeys = new Set<string>();
+    const touchedNoteIds = new Set<number>();
+    let skippedReadonlyCount = 0;
+
+    for (const note of candidates) {
+      const targetIndices = note.fields
+        .map((_, idx) => idx)
+        .filter((idx) => {
+          if (params.fieldTarget === "front") return idx === 0;
+          if (params.fieldTarget === "back") return idx >= 1;
+          return true;
+        });
+
+      if (note.eligibility === "readonly") {
+        const anyMatch = targetIndices.some((idx) => {
+          matcher.lastIndex = 0;
+          return matcher.test(note.fields[idx] ?? "");
+        });
+        if (anyMatch) skippedReadonlyCount++;
+        continue;
+      }
+
+      for (const idx of targetIndices) {
+        const currentValue =
+          draftMap.get(note.noteId)?.get(idx) ?? note.fields[idx] ?? "";
+        matcher.lastIndex = 0;
+        if (!matcher.test(currentValue)) continue;
+
+        if (!note.editableFieldIndices.has(idx) || note.lockedFieldIndices.has(idx)) {
+          skippedReadonlyCount++;
+          continue;
+        }
+
+        matcher.lastIndex = 0;
+        const nextValue = params.useRegex
+          ? currentValue.replace(matcher, params.replace)
+          : currentValue.replace(matcher, () => params.replace);
+
+        if (nextValue !== currentValue) {
+          proposedEdits.push({
+            noteId: note.noteId,
+            fieldIndex: idx,
+            newValue: nextValue,
+          });
+          if (nextValue === (note.fields[idx] ?? "")) {
+            revertedTargets.push({ noteId: note.noteId, fieldIndex: idx });
+          }
+          proposedKeys.add(`${note.noteId}:${idx}`);
+          touchedNoteIds.add(note.noteId);
+        }
+      }
+    }
+
+    if (proposedEdits.length === 0) {
+      return {
+        valid: true,
+        matchedNotesCount: 0,
+        matchedFieldsCount: 0,
+        skippedReadonlyCount,
+        validationErrors: [],
+        sampleDiffs: [],
+        proposedEdits: [],
+        revertedTargets: [],
+      };
+    }
+
+    // Merge proposed edits over existing drafts and validate the combined batch.
+    const mergedMap = new Map<string, BatchNoteEdit>();
+    for (const draft of params.currentDrafts ?? []) {
+      if (draft.fieldIndex === undefined) continue;
+      mergedMap.set(`${draft.noteId}:${draft.fieldIndex}`, draft);
+    }
+    for (const edit of proposedEdits) {
+      mergedMap.set(`${edit.noteId}:${edit.fieldIndex}`, edit);
+    }
+
+    const validation = this.validateBatch(Array.from(mergedMap.values()));
+    const relevantErrors = validation.fieldErrors.filter((err) =>
+      err.fieldIndex !== undefined
+        ? proposedKeys.has(`${err.noteId}:${err.fieldIndex}`)
+        : touchedNoteIds.has(err.noteId)
+    );
+    const sampleDiffs = validation.diffs
+      .filter((d) => d.changed && proposedKeys.has(`${d.noteId}:${d.fieldIndex}`))
+      .slice(0, 12);
+
+    return {
+      valid: validation.valid,
+      matchedNotesCount: touchedNoteIds.size,
+      matchedFieldsCount: proposedEdits.length,
+      skippedReadonlyCount,
+      validationErrors: relevantErrors.length > 0 ? relevantErrors : validation.fieldErrors,
+      sampleDiffs,
+      proposedEdits,
+      revertedTargets,
     };
   }
 
@@ -538,6 +873,10 @@ export class ApkgSession {
 
     const fields: NoteFieldDetail[] = note.fields.map((value, index) => {
       const mediaNames = extractFieldMediaRefs(value);
+      const soundRefs: NoteSoundRef[] = extractFieldSoundRefs(value).map((fileName) => ({
+        fileName,
+        available: this.mediaIndex.has(fileName.normalize("NFC")),
+      }));
       const editable = note.editableFieldIndices.has(index);
       const locked = note.lockedFieldIndices.has(index);
       const lockReason = note.lockReasons[index];
@@ -551,6 +890,7 @@ export class ApkgSession {
         hasHtml: /<[^>]+>/.test(value),
         hasMedia: mediaNames.length > 0,
         mediaNames,
+        soundRefs,
       };
     });
 
@@ -567,6 +907,64 @@ export class ApkgSession {
       fields,
       cards: note.cards.map((c) => ({ ...c })),
       hasReviewedCard: note.hasReviewedCard,
+    };
+  }
+
+  getMedia(fileName: string): MediaFileResult | null {
+    const normalized = fileName.normalize("NFC");
+    const entry = this.mediaIndex.get(normalized);
+    if (!entry) return null;
+
+    const mimeType = guessMediaMimeType(fileName);
+    const cached = this.mediaCache.get(normalized);
+    if (cached) {
+      this.mediaCache.delete(normalized);
+      this.mediaCache.set(normalized, cached);
+      return {
+        fileName,
+        mimeType,
+        bytes: cached.slice(),
+      };
+    }
+
+    if (this.sourceBytes.byteLength === 0) {
+      throw new EngineError(
+        "INTERNAL_ERROR",
+        "Source archive bytes were not retained for this session."
+      );
+    }
+
+    const extracted = unzipSync(this.sourceBytes, {
+      filter: (file) => file.name === entry.zipKey,
+    });
+    const raw = extracted[entry.zipKey];
+    if (!raw) return null;
+
+    const bytes = entry.isZstd
+      ? decompressZstdToBytes(raw, PACKAGE_LIMITS.maxMediaFileBytes, fileName)
+      : raw.slice();
+
+    if (bytes.byteLength <= ApkgSession.MAX_MEDIA_CACHE_BYTES) {
+      while (
+        this.mediaCache.size >= ApkgSession.MAX_MEDIA_CACHE_ENTRIES ||
+        this.mediaCacheBytes + bytes.byteLength > ApkgSession.MAX_MEDIA_CACHE_BYTES
+      ) {
+        const oldestKey = this.mediaCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestBytes = this.mediaCache.get(oldestKey);
+        this.mediaCache.delete(oldestKey);
+        if (oldestBytes) {
+          this.mediaCacheBytes -= oldestBytes.byteLength;
+        }
+      }
+      this.mediaCache.set(normalized, bytes.slice());
+      this.mediaCacheBytes += bytes.byteLength;
+    }
+
+    return {
+      fileName,
+      mimeType,
+      bytes,
     };
   }
 
@@ -781,6 +1179,35 @@ export class ApkgSession {
             });
           }
         }
+      } else if (note.eligibility === "custom") {
+        if (
+          fieldMap.has(0) &&
+          !fieldIsEmpty(note.fields[0] ?? "") &&
+          fieldIsEmpty(afterFields[0] ?? "")
+        ) {
+          fieldErrors.push({
+            noteId,
+            fieldIndex: 0,
+            fieldName: note.fieldNames[0] ?? "Field 1",
+            message: `${note.fieldNames[0] ?? "Field 1"} cannot be blank.`,
+          });
+        }
+        const topologyErr = validateCustomNoteTopology(
+          note.templates,
+          note.fieldNames,
+          note.fields,
+          afterFields,
+          note.cardOrds
+        );
+        if (topologyErr) {
+          const firstIdx = Array.from(fieldMap.keys())[0] ?? 0;
+          fieldErrors.push({
+            noteId,
+            fieldIndex: firstIdx,
+            fieldName: note.fieldNames[firstIdx] ?? `Field ${firstIdx + 1}`,
+            message: topologyErr,
+          });
+        }
       }
     }
 
@@ -804,6 +1231,12 @@ export class ApkgSession {
   }
 
   async exportNoop(): Promise<ExportResult> {
+    if (this.sourceBytes.byteLength === 0) {
+      throw new EngineError(
+        "INTERNAL_ERROR",
+        "Source archive bytes were not retained for this session."
+      );
+    }
     return {
       bytes: this.sourceBytes.slice(),
       fileName: buildOutputFileName(this.fileName, "noop"),
@@ -814,7 +1247,96 @@ export class ApkgSession {
     };
   }
 
+  exportTable(options: TableExportOptions): TableExportResult {
+    const deckFilter = options.deckFilter?.trim() || undefined;
+    const notetypeFilter = options.notetypeFilter?.trim() || undefined;
+
+    const filtered = this.noteRecords.filter((note) => {
+      if (
+        deckFilter &&
+        !note.cards.some((c) => c.deckName === deckFilter) &&
+        note.deckName !== deckFilter
+      ) {
+        return false;
+      }
+      if (notetypeFilter && note.notetypeName !== notetypeFilter) {
+        return false;
+      }
+      return true;
+    });
+
+    let maxFields = 1;
+    for (const note of filtered) {
+      if (note.fields.length > maxFields) {
+        maxFields = note.fields.length;
+      }
+    }
+
+    let fieldColumns: string[] | null = null;
+    if (filtered.length > 0) {
+      const firstNames = filtered[0].fieldNames;
+      const allSameFieldNames = filtered.every(
+        (n) =>
+          n.fieldNames.length === firstNames.length &&
+          n.fieldNames.every((name, idx) => name === firstNames[idx])
+      );
+      if (allSameFieldNames && firstNames.length > 0) {
+        fieldColumns = [...firstNames];
+        maxFields = firstNames.length;
+      }
+    } else if (notetypeFilter) {
+      const nt = this.inspection.notetypes.find((n) => n.name === notetypeFilter);
+      if (nt && nt.fieldNames.length > 0) {
+        fieldColumns = [...nt.fieldNames];
+        maxFields = nt.fieldNames.length;
+      }
+    }
+
+    if (!fieldColumns) {
+      fieldColumns = Array.from({ length: maxFields }, (_, i) => `Field ${i + 1}`);
+    }
+
+    const columnNames: string[] = [...fieldColumns];
+    if (options.includeDeck) columnNames.push("Deck");
+    if (options.includeNotetype) columnNames.push("Note Type");
+    if (options.includeTags) columnNames.push("Tags");
+    if (options.includeStudyState) columnNames.push("Study State");
+
+    const rows: string[][] = filtered.map((note) => {
+      const row: string[] = [];
+      for (let i = 0; i < maxFields; i++) {
+        const raw = note.fields[i] ?? "";
+        row.push(
+          options.stripHtml
+            ? stripHtmlPreservingMediaFilenames(raw).replace(/\s+/g, " ").trim()
+            : raw
+        );
+      }
+      if (options.includeDeck) row.push(note.deckName);
+      if (options.includeNotetype) row.push(note.notetypeName);
+      if (options.includeTags) row.push(note.tags.join(" "));
+      if (options.includeStudyState) row.push(summarizeNoteStudyState(note.cards));
+      return row;
+    });
+
+    const formatted = serializeTableOutput(options.format, columnNames, rows, options.utf8Bom);
+    return {
+      bytes: formatted.bytes,
+      fileName: buildTableOutputFileName(this.fileName, options.format),
+      mimeType: formatted.mimeType,
+      rowCount: rows.length,
+      columnNames,
+      previewRows: rows.slice(0, 10),
+    };
+  }
+
   async exportBatch(edits: readonly BatchNoteEdit[]): Promise<ExportResult> {
+    if (this.sourceBytes.byteLength === 0) {
+      throw new EngineError(
+        "INTERNAL_ERROR",
+        "Source archive bytes were not retained for this session."
+      );
+    }
     if (edits.length === 0) {
       return this.exportNoop();
     }
@@ -841,9 +1363,9 @@ export class ApkgSession {
     if (changedByNote.size === 0) {
       return {
         bytes: this.sourceBytes.slice(),
-        fileName: buildOutputFileName(this.fileName, "edited"),
+        fileName: buildOutputFileName(this.fileName, "noop"),
         format: this.format,
-        mode: "edit",
+        mode: "noop",
         editedNoteCount: 0,
         diffs: validation.diffs,
       };
@@ -1103,12 +1625,14 @@ export class ApkgSession {
       let sortFieldIndex = 0;
       let notetypeName = `Notetype ${row.mid}`;
       let fieldNames = fields.map((_, i) => `Field ${i + 1}`);
+      let templates: NotetypeTemplateInfo[] = [];
 
       if (!ntCls) {
         readonlyReason = "Note references an unknown note type.";
       } else {
         notetypeName = ntCls.name;
         fieldNames = ntCls.fieldNames;
+        templates = ntCls.templates;
         sortFieldIndex =
           ntCls.sortFieldIdx >= 0 && ntCls.sortFieldIdx < fields.length
             ? ntCls.sortFieldIdx
@@ -1164,9 +1688,12 @@ export class ApkgSession {
         lockedFieldIndices,
         lockReasons,
         fieldNames,
+        templates,
         cards,
         cardOrds,
         hasReviewedCard,
+        hasMedia: fields.some((f) => extractFieldMediaRefs(f).length > 0),
+        isDuplicate: false,
         previewFront,
         previewBackOrText,
         searchCorpus,
@@ -1175,6 +1702,39 @@ export class ApkgSession {
       this.noteById.set(record.noteId, record);
     }
 
+    // Duplicate detection by normalized non-empty sort field
+    const dupBuckets = new Map<string, { displayText: string; noteIds: number[] }>();
+    for (const record of this.noteRecords) {
+      const sortRaw = record.fields[record.sortFieldIndex] ?? "";
+      const plain = stripHtmlPreservingMediaFilenames(sortRaw).replace(/\s+/g, " ").trim();
+      if (!plain) continue;
+      const key = plain.toLowerCase();
+      let bucket = dupBuckets.get(key);
+      if (!bucket) {
+        bucket = { displayText: plain, noteIds: [] };
+        dupBuckets.set(key, bucket);
+      }
+      bucket.noteIds.push(record.noteId);
+    }
+
+    const duplicateGroups: DuplicateGroup[] = [];
+    let duplicateNoteCount = 0;
+    for (const [key, bucket] of dupBuckets) {
+      if (bucket.noteIds.length < 2) continue;
+      duplicateGroups.push({
+        key,
+        displayText: bucket.displayText,
+        noteIds: bucket.noteIds,
+        count: bucket.noteIds.length,
+      });
+      duplicateNoteCount += bucket.noteIds.length;
+      for (const id of bucket.noteIds) {
+        const rec = this.noteById.get(id);
+        if (rec) rec.isDuplicate = true;
+      }
+    }
+    duplicateGroups.sort((a, b) => b.count - a.count || a.displayText.localeCompare(b.displayText));
+
     const decks: DeckSummary[] = data.decks.map((d) => ({
       id: d.id,
       name: d.name.replace(/\x1f/g, "::"),
@@ -1182,8 +1742,12 @@ export class ApkgSession {
       cardCount: deckCardCounts.get(d.id) ?? 0,
     }));
 
+    const templateStrings: string[] = [];
     const notetypes: NotetypeSummary[] = data.notetypes.map((nt) => {
       const cls = ntClassificationById.get(nt.id)!;
+      for (const t of cls.templates) {
+        templateStrings.push(t.qFormat, t.aFormat);
+      }
       return {
         id: nt.id,
         name: nt.name,
@@ -1197,6 +1761,46 @@ export class ApkgSession {
     });
 
     const mediaRefs = inspectMediaReferences(allFields, mediaNames);
+    const templateRefs = inspectMediaReferences(templateStrings, mediaNames);
+    const allReferencedSet = new Set<string>([
+      ...mediaRefs.referencedSet,
+      ...templateRefs.referencedSet,
+    ]);
+
+    const unusedMediaNames = mediaNames
+      .filter((name) => !allReferencedSet.has(name.normalize("NFC")))
+      .sort();
+
+    const largestMediaFiles: MediaFileSizeItem[] = Array.from(this.mediaIndex.entries())
+      .map(([name, meta]) => ({
+        name,
+        bytes: meta.byteLength,
+        referenced: allReferencedSet.has(name),
+      }))
+      .sort((a, b) => b.bytes - a.bytes || a.name.localeCompare(b.name))
+      .slice(0, 10);
+
+    const cardStates: CardStateBreakdown = {
+      newCount: 0,
+      learningCount: 0,
+      reviewCount: 0,
+      suspendedCount: 0,
+      buriedCount: 0,
+    };
+    for (const c of data.cards) {
+      if (c.queue === -1) {
+        cardStates.suspendedCount++;
+      } else if (c.queue === -2 || c.queue === -3) {
+        cardStates.buriedCount++;
+      } else if (c.type === 0) {
+        cardStates.newCount++;
+      } else if (c.type === 2) {
+        cardStates.reviewCount++;
+      } else {
+        cardStates.learningCount++;
+      }
+    }
+
     const hasScheduling =
       data.revlog.length > 0 ||
       data.cards.some((c) => c.type !== 0 || c.reps > 0);
@@ -1215,8 +1819,17 @@ export class ApkgSession {
       hasScheduling,
       presetNames: data.deckConfig.map((dc) => dc.name),
       mediaFileCount: mediaNames.length,
-      mediaRefs,
+      mediaRefs: {
+        referencedCount: mediaRefs.referencedCount,
+        availableCount: mediaRefs.availableCount,
+        missingNames: mediaRefs.missingNames,
+      },
       missingMediaNames: [...mediaRefs.missingNames],
+      unusedMediaNames,
+      largestMediaFiles,
+      cardStates,
+      duplicateGroups,
+      duplicateNoteCount,
       editableNoteCount,
       readonlyNoteCount,
     };
@@ -1247,4 +1860,148 @@ function openCollectionOrThrow(bytes: Uint8Array, SQL: SqlJsStatic): Collection 
 function buildOutputFileName(inputName: string, suffix: "edited" | "noop"): string {
   const base = inputName.replace(/\.apkg$/i, "") || "deck";
   return `${base}.${suffix}.apkg`;
+}
+
+function guessMediaMimeType(fileName: string): string {
+  const ext = fileName.split(".").pop()?.toLowerCase() ?? "";
+  switch (ext) {
+    case "mp3":
+      return "audio/mpeg";
+    case "ogg":
+    case "oga":
+    case "opus":
+      return "audio/ogg";
+    case "wav":
+      return "audio/wav";
+    case "m4a":
+    case "aac":
+      return "audio/mp4";
+    case "flac":
+      return "audio/flac";
+    case "webm":
+      return "audio/webm";
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "gif":
+      return "image/gif";
+    case "webp":
+      return "image/webp";
+    case "svg":
+      return "image/svg+xml";
+    default:
+      return "application/octet-stream";
+  }
+}
+
+function buildTableOutputFileName(inputName: string, format: TableExportFormat): string {
+  const base = inputName.replace(/\.apkg$/i, "") || "deck";
+  const ext = format === "markdown" ? "md" : format;
+  return `${base}.${ext}`;
+}
+
+function summarizeNoteStudyState(cards: readonly NoteCardSummary[]): string {
+  if (cards.length === 0) return "No cards";
+  const allSuspended = cards.every((c) => c.queue === -1);
+  if (allSuspended) {
+    return cards.length === 1 ? "Suspended (1 card)" : `Suspended (${cards.length} cards)`;
+  }
+  const reviewedCount = cards.filter((c) => c.hasReviewed).length;
+  if (reviewedCount > 0) {
+    const totalReps = cards.reduce((sum, c) => sum + c.reps, 0);
+    return totalReps > 0
+      ? `Reviewed (${totalReps} reps, ${cards.length} ${cards.length === 1 ? "card" : "cards"})`
+      : `Reviewed (${cards.length} ${cards.length === 1 ? "card" : "cards"})`;
+  }
+  return `New (${cards.length} ${cards.length === 1 ? "card" : "cards"})`;
+}
+
+function escapeCsvCell(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+function sanitizeTsvCell(value: string): string {
+  return value.replace(/[\t\r\n]+/g, " ");
+}
+
+function escapeMarkdownCell(value: string): string {
+  return value.replace(/\|/g, "\\|").replace(/\r?\n/g, "<br>");
+}
+
+function makeUniqueKeys(columnNames: readonly string[]): string[] {
+  const counts = new Map<string, number>();
+  return columnNames.map((rawName) => {
+    const base = rawName || "Column";
+    const seen = counts.get(base) ?? 0;
+    counts.set(base, seen + 1);
+    return seen === 0 ? base : `${base} (${seen + 1})`;
+  });
+}
+
+function encodeTextBytes(text: string, withUtf8Bom: boolean): Uint8Array {
+  const body = new TextEncoder().encode(text);
+  if (!withUtf8Bom) return body;
+  const out = new Uint8Array(3 + body.byteLength);
+  out[0] = 0xef;
+  out[1] = 0xbb;
+  out[2] = 0xbf;
+  out.set(body, 3);
+  return out;
+}
+
+function serializeTableOutput(
+  format: TableExportFormat,
+  columnNames: readonly string[],
+  rows: readonly string[][],
+  utf8Bom: boolean
+): { bytes: Uint8Array; mimeType: string } {
+  if (format === "csv") {
+    const lines = [
+      columnNames.map(escapeCsvCell).join(","),
+      ...rows.map((row) => row.map(escapeCsvCell).join(",")),
+    ];
+    return {
+      bytes: encodeTextBytes(lines.join("\r\n") + "\r\n", utf8Bom),
+      mimeType: "text/csv;charset=utf-8",
+    };
+  }
+
+  if (format === "tsv") {
+    const lines = [
+      columnNames.map(sanitizeTsvCell).join("\t"),
+      ...rows.map((row) => row.map(sanitizeTsvCell).join("\t")),
+    ];
+    return {
+      bytes: encodeTextBytes(lines.join("\n") + "\n", utf8Bom),
+      mimeType: "text/tab-separated-values;charset=utf-8",
+    };
+  }
+
+  if (format === "json") {
+    const keys = makeUniqueKeys(columnNames);
+    const objects = rows.map((row) => {
+      const obj: Record<string, string> = {};
+      for (let i = 0; i < keys.length; i++) {
+        obj[keys[i]] = row[i] ?? "";
+      }
+      return obj;
+    });
+    return {
+      bytes: encodeTextBytes(JSON.stringify(objects, null, 2) + "\n", false),
+      mimeType: "application/json;charset=utf-8",
+    };
+  }
+
+  const headerLine = `| ${columnNames.map(escapeMarkdownCell).join(" | ")} |`;
+  const sepLine = `| ${columnNames.map(() => "---").join(" | ")} |`;
+  const dataLines = rows.map((row) => `| ${row.map(escapeMarkdownCell).join(" | ")} |`);
+  return {
+    bytes: encodeTextBytes([headerLine, sepLine, ...dataLines].join("\n") + "\n", false),
+    mimeType: "text/markdown;charset=utf-8",
+  };
 }

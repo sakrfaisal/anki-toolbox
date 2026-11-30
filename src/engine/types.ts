@@ -43,7 +43,162 @@ export type NoteEligibility =
   | "basic-reversed"
   | "basic-optional-reversed"
   | "cloze"
+  | "custom"
   | "readonly";
+
+export interface NoteSoundRef {
+  fileName: string;
+  available: boolean;
+}
+
+export interface MediaFileResult {
+  fileName: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
+export type TableExportFormat = "csv" | "tsv" | "json" | "markdown";
+
+export type SearchQuickFilter =
+  | "all"
+  | "editable"
+  | "readonly"
+  | "cloze"
+  | "media"
+  | "duplicates";
+
+export interface MediaFileSizeItem {
+  name: string;
+  bytes: number;
+  referenced: boolean;
+}
+
+export interface CardStateBreakdown {
+  newCount: number;
+  learningCount: number;
+  reviewCount: number;
+  suspendedCount: number;
+  buriedCount: number;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  displayText: string;
+  noteIds: number[];
+  count: number;
+}
+
+export interface BulkReplaceRequest {
+  find: string;
+  replace: string;
+  useRegex: boolean;
+  matchCase: boolean;
+  wholeWord: boolean;
+  scope: "filtered" | "all";
+  fieldTarget: "all" | "front" | "back";
+  query?: string;
+  deckFilter?: string;
+  notetypeFilter?: string;
+  quickFilter?: SearchQuickFilter;
+  onlyNoteIds?: number[];
+  currentDrafts?: BatchNoteEdit[];
+}
+
+export interface BulkReplacePreviewResult {
+  valid: boolean;
+  error?: string;
+  matchedNotesCount: number;
+  matchedFieldsCount: number;
+  skippedReadonlyCount: number;
+  validationErrors: FieldEditError[];
+  sampleDiffs: NoteDiffSummary[];
+  proposedEdits: BatchNoteEdit[];
+  revertedTargets?: { noteId: number; fieldIndex: number }[];
+}
+
+export type DeckDiffMatchMode = "guid" | "first-field";
+
+export interface DeckDiffFieldChange {
+  fieldIndex: number;
+  fieldName: string;
+  beforeValue: string;
+  afterValue: string;
+}
+
+export interface DeckDiffNoteEntry {
+  kind: "added" | "removed" | "modified" | "tags-only" | "moved";
+  matchKey: string;
+  guid: string;
+  noteIdBefore?: number;
+  noteIdAfter?: number;
+  deckBefore?: string;
+  deckAfter?: string;
+  notetypeBefore?: string;
+  notetypeAfter?: string;
+  previewTitle: string;
+  previewSubtitle: string;
+  fieldChanges: DeckDiffFieldChange[];
+  tagsAdded: string[];
+  tagsRemoved: string[];
+  fieldsSnapshot?: { name: string; value: string }[];
+}
+
+export interface DeckDiffReport {
+  matchMode: DeckDiffMatchMode;
+  deckA: {
+    fileName: string;
+    fileSizeBytes: number;
+    format: PackageFormat;
+    noteCount: number;
+    cardCount: number;
+    deckCount: number;
+    mediaFileCount: number;
+  };
+  deckB: {
+    fileName: string;
+    fileSizeBytes: number;
+    format: PackageFormat;
+    noteCount: number;
+    cardCount: number;
+    deckCount: number;
+    mediaFileCount: number;
+  };
+  addedCount: number;
+  removedCount: number;
+  modifiedCount: number;
+  tagsOnlyCount: number;
+  movedCount: number;
+  unchangedCount: number;
+  decksAdded: string[];
+  decksRemoved: string[];
+  notetypesAdded: string[];
+  notetypesRemoved: string[];
+  mediaAdded: string[];
+  mediaRemoved: string[];
+  entries: DeckDiffNoteEntry[];
+  truncatedEntries: boolean;
+}
+
+export interface TableExportOptions {
+  format: TableExportFormat;
+  deckFilter?: string;
+  notetypeFilter?: string;
+  stripHtml: boolean;
+  includeTags: boolean;
+  includeDeck: boolean;
+  includeNotetype: boolean;
+  includeStudyState: boolean;
+  utf8Bom: boolean;
+}
+
+export interface TableExportResult {
+  bytes: Uint8Array;
+  fileName: string;
+  mimeType: string;
+  rowCount: number;
+  columnNames: string[];
+  previewRows: string[][];
+}
 
 export interface DeckSummary {
   id: number;
@@ -85,6 +240,11 @@ export interface PackageInspection {
   mediaFileCount: number;
   mediaRefs: MediaRefSummary;
   missingMediaNames: string[];
+  unusedMediaNames: string[];
+  largestMediaFiles: MediaFileSizeItem[];
+  cardStates: CardStateBreakdown;
+  duplicateGroups: DuplicateGroup[];
+  duplicateNoteCount: number;
   editableNoteCount: number;
   readonlyNoteCount: number;
 }
@@ -101,6 +261,8 @@ export interface NoteListItem {
   previewBackOrText: string;
   tags: string[];
   hasReviewedCard: boolean;
+  hasMedia: boolean;
+  isDuplicate: boolean;
 }
 
 export interface NoteFieldDetail {
@@ -113,6 +275,7 @@ export interface NoteFieldDetail {
   hasHtml: boolean;
   hasMedia: boolean;
   mediaNames: string[];
+  soundRefs: NoteSoundRef[];
 }
 
 export interface NoteCardSummary {
@@ -196,6 +359,9 @@ export type WorkerRequest =
       query: string;
       deckFilter?: string;
       notetypeFilter?: string;
+      quickFilter?: SearchQuickFilter;
+      onlyNoteIds?: number[];
+      currentDrafts?: BatchNoteEdit[];
       page: number;
       pageSize: number;
     }
@@ -203,6 +369,11 @@ export type WorkerRequest =
       type: "get-note";
       requestId: number;
       noteId: number;
+    }
+  | {
+      type: "get-media";
+      requestId: number;
+      fileName: string;
     }
   | {
       type: "validate-batch";
@@ -213,6 +384,23 @@ export type WorkerRequest =
       type: "export-batch";
       requestId: number;
       edits: BatchNoteEdit[];
+    }
+  | {
+      type: "export-table";
+      requestId: number;
+      options: TableExportOptions;
+    }
+  | {
+      type: "preview-bulk-replace";
+      requestId: number;
+      params: BulkReplaceRequest;
+    }
+  | {
+      type: "diff-decks";
+      requestId: number;
+      fileA: File;
+      fileB: File;
+      matchMode: DeckDiffMatchMode;
     };
 
 export type WorkerResponse =
@@ -235,6 +423,11 @@ export type WorkerResponse =
       note: NoteDetail;
     }
   | {
+      type: "media-file";
+      requestId: number;
+      file: MediaFileResult | null;
+    }
+  | {
       type: "batch-validated";
       requestId: number;
       valid: boolean;
@@ -245,6 +438,21 @@ export type WorkerResponse =
       type: "exported";
       requestId: number;
       result: ExportResult;
+    }
+  | {
+      type: "table-exported";
+      requestId: number;
+      result: TableExportResult;
+    }
+  | {
+      type: "bulk-replace-preview";
+      requestId: number;
+      result: BulkReplacePreviewResult;
+    }
+  | {
+      type: "decks-diffed";
+      requestId: number;
+      report: DeckDiffReport;
     }
   | {
       type: "batch-error";

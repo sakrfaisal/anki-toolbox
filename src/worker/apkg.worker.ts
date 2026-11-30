@@ -1,6 +1,7 @@
 import initSqlJs, { type SqlJsStatic } from "sql.js";
 import sqlWasmUrl from "sql.js/dist/sql-wasm-browser.wasm?url";
 import { ApkgSession } from "../engine/apkg-engine.ts";
+import { compareDeckSnapshots, type DeckDiffSnapshot } from "../engine/deck-diff.ts";
 import { PACKAGE_LIMITS } from "../engine/limits.ts";
 import {
   BatchEditError,
@@ -76,6 +77,9 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
         query: msg.query,
         deckFilter: msg.deckFilter,
         notetypeFilter: msg.notetypeFilter,
+        quickFilter: msg.quickFilter,
+        onlyNoteIds: msg.onlyNoteIds,
+        currentDrafts: msg.currentDrafts,
         page: msg.page,
         pageSize: msg.pageSize,
       });
@@ -100,6 +104,22 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
         note,
       };
       self.postMessage(response);
+      return;
+    }
+
+    if (msg.type === "get-media") {
+      const session = requireSession();
+      const file = session.getMedia(msg.fileName);
+      const response: WorkerResponse = {
+        type: "media-file",
+        requestId: msg.requestId,
+        file,
+      };
+      if (file) {
+        self.postMessage(response, { transfer: [file.bytes.buffer] });
+      } else {
+        self.postMessage(response);
+      }
       return;
     }
 
@@ -143,6 +163,58 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
         }
         throw err;
       }
+      return;
+    }
+
+    if (msg.type === "export-table") {
+      const session = requireSession();
+      const result = session.exportTable(msg.options);
+      const response: WorkerResponse = {
+        type: "table-exported",
+        requestId: msg.requestId,
+        result,
+      };
+      self.postMessage(response, { transfer: [result.bytes.buffer] });
+      return;
+    }
+
+    if (msg.type === "preview-bulk-replace") {
+      const session = requireSession();
+      const result = session.previewBulkReplace(msg.params);
+      const response: WorkerResponse = {
+        type: "bulk-replace-preview",
+        requestId: msg.requestId,
+        result,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (msg.type === "diff-decks") {
+      const readSnapshot = async (file: File): Promise<DeckDiffSnapshot> => {
+        if (file.size > PACKAGE_LIMITS.maxArchiveBytes) {
+          throw new EngineError(
+            "ARCHIVE_TOO_LARGE",
+            `Package "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MiB, exceeding the ${PACKAGE_LIMITS.maxArchiveBytes / (1024 * 1024)} MiB limit.`
+          );
+        }
+        const SQL = await getSql();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const tempSession = ApkgSession.open(bytes, file.name, SQL, {
+          retainSourceBytes: false,
+        });
+        return tempSession.extractDiffSnapshot();
+      };
+
+      const snapA = await readSnapshot(msg.fileA);
+      const snapB = await readSnapshot(msg.fileB);
+      const report = compareDeckSnapshots(snapA, snapB, msg.matchMode);
+      const response: WorkerResponse = {
+        type: "decks-diffed",
+        requestId: msg.requestId,
+        report,
+      };
+      self.postMessage(response);
       return;
     }
   } catch (err) {

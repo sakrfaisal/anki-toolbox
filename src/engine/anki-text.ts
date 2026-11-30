@@ -503,3 +503,24 @@ export function extractFieldMediaRefs(field: string): string[] {
   }
   return refs;
 }
+
+/**
+ * Extracts deduplicated local `[sound:...]` filenames referenced by a field in appearance order.
+ */
+export function extractFieldSoundRefs(field: string): string[] {
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  SOUND_RE.lastIndex = 0;
+  let soundMatch: RegExpExecArray | null;
+  while ((soundMatch = SOUND_RE.exec(field)) !== null) {
+    const raw = (soundMatch[1] ?? "").trim();
+    if (raw && !/^(?:https?:|data:|blob:)/i.test(raw)) {
+      const normalized = decodeHtmlEntitiesForMedia(raw);
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        refs.push(normalized);
+      }
+    }
+  }
+  return refs;
+}

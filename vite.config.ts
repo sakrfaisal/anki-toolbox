@@ -13,7 +13,65 @@ const CANONICAL_ROUTES: Record<string, string> = {
   "/index.html": "/",
   "/anki-deck-editor/index.html": "/anki-deck-editor/",
   "/anki-deck-inspector/index.html": "/anki-deck-inspector/",
+  "/anki-apkg-to-csv/index.html": "/anki-apkg-to-csv/",
+  "/anki-deck-diff/index.html": "/anki-deck-diff/",
 };
+
+const ROUTE_APP_NAMES: Record<string, string> = {
+  "/": "Anki Toolbox — Private Browser Tools for Anki Decks",
+  "/anki-deck-editor/": "Anki Deck Editor",
+  "/anki-deck-inspector/": "Anki Deck Inspector",
+  "/anki-apkg-to-csv/": "Anki APKG to CSV Converter",
+  "/anki-deck-diff/": "Anki Deck Diff",
+};
+
+function decodeBasicHtmlEntities(text: string): string {
+  return text
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractFaqEntities(html: string): {
+  "@type": "Question";
+  name: string;
+  acceptedAnswer: { "@type": "Answer"; text: string };
+}[] {
+  const sectionMatch = /<section\b[^>]*class="[^"]*\bfaq-section\b[^"]*"[^>]*>([\s\S]*?)<\/section>/i.exec(
+    html
+  );
+  if (!sectionMatch) return [];
+
+  const items: {
+    "@type": "Question";
+    name: string;
+    acceptedAnswer: { "@type": "Answer"; text: string };
+  }[] = [];
+
+  const detailsRe =
+    /<details\b[^>]*>\s*<summary>([\s\S]*?)<\/summary>\s*<p>([\s\S]*?)<\/p>\s*<\/details>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = detailsRe.exec(sectionMatch[1])) !== null) {
+    const question = decodeBasicHtmlEntities(match[1]);
+    const answer = decodeBasicHtmlEntities(match[2]);
+    if (question && answer) {
+      items.push({
+        "@type": "Question",
+        name: question,
+        acceptedAnswer: {
+          "@type": "Answer",
+          text: answer,
+        },
+      });
+    }
+  }
+  return items;
+}
 
 function seoStaticAssetsPlugin(): Plugin {
   const origin = normalizeOrigin(process.env.SITE_ORIGIN || process.env.VITE_SITE_URL);
@@ -37,6 +95,7 @@ function seoStaticAssetsPlugin(): Plugin {
         const title = titleMatch?.[1] ?? "Anki Toolbox";
         const desc = descMatch?.[1] ?? "";
 
+        const ogImageUrl = `${origin}/og-image.png`;
         const tags = [
           {
             tag: "meta",
@@ -63,6 +122,45 @@ function seoStaticAssetsPlugin(): Plugin {
             attrs: { property: "og:url", content: canonicalUrl },
             injectTo: "head" as const,
           },
+          {
+            tag: "meta",
+            attrs: { property: "og:image", content: ogImageUrl },
+            injectTo: "head" as const,
+          },
+          {
+            tag: "meta",
+            attrs: { property: "og:image:width", content: "1200" },
+            injectTo: "head" as const,
+          },
+          {
+            tag: "meta",
+            attrs: { property: "og:image:height", content: "630" },
+            injectTo: "head" as const,
+          },
+          {
+            tag: "meta",
+            attrs: {
+              property: "og:image:alt",
+              content:
+                "Anki Toolbox — Private browser editor, inspector, and CSV converter for Anki .apkg decks",
+            },
+            injectTo: "head" as const,
+          },
+          {
+            tag: "meta",
+            attrs: { name: "twitter:card", content: "summary_large_image" },
+            injectTo: "head" as const,
+          },
+          {
+            tag: "meta",
+            attrs: { name: "twitter:title", content: title },
+            injectTo: "head" as const,
+          },
+          {
+            tag: "meta",
+            attrs: { name: "twitter:image", content: ogImageUrl },
+            injectTo: "head" as const,
+          },
           ...(desc
             ? [
                 {
@@ -70,8 +168,48 @@ function seoStaticAssetsPlugin(): Plugin {
                   attrs: { property: "og:description", content: desc },
                   injectTo: "head" as const,
                 },
+                {
+                  tag: "meta",
+                  attrs: { name: "twitter:description", content: desc },
+                  injectTo: "head" as const,
+                },
               ]
             : []),
+          {
+            tag: "script",
+            attrs: { type: "application/ld+json" },
+            children: (() => {
+              const faqEntities = extractFaqEntities(html);
+              const graph: Record<string, unknown>[] = [
+                {
+                  "@type": "WebApplication",
+                  name: ROUTE_APP_NAMES[routePath] ?? title,
+                  url: canonicalUrl,
+                  description: desc,
+                  applicationCategory: "EducationalApplication",
+                  operatingSystem: "Any",
+                  browserRequirements: "Requires JavaScript and WebAssembly",
+                  isAccessibleForFree: true,
+                  offers: {
+                    "@type": "Offer",
+                    price: "0",
+                    priceCurrency: "USD",
+                  },
+                },
+              ];
+              if (faqEntities.length > 0) {
+                graph.push({
+                  "@type": "FAQPage",
+                  mainEntity: faqEntities,
+                });
+              }
+              return JSON.stringify({
+                "@context": "https://schema.org",
+                "@graph": graph,
+              }).replace(/</g, "\\u003c");
+            })(),
+            injectTo: "head" as const,
+          },
         ];
 
         return { html, tags };
@@ -114,6 +252,8 @@ export default defineConfig({
         main: resolve(import.meta.dirname, "index.html"),
         editor: resolve(import.meta.dirname, "anki-deck-editor/index.html"),
         inspector: resolve(import.meta.dirname, "anki-deck-inspector/index.html"),
+        exporter: resolve(import.meta.dirname, "anki-apkg-to-csv/index.html"),
+        diff: resolve(import.meta.dirname, "anki-deck-diff/index.html"),
         notFound: resolve(import.meta.dirname, "404.html"),
       },
     },

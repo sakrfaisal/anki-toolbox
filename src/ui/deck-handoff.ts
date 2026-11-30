@@ -1,0 +1,172 @@
+export const SAMPLE_DECK_URL = "/samples/japanese-essentials.apkg";
+export const SAMPLE_DECK_FILENAME = "japanese-essentials.apkg";
+
+const HANDOFF_DB_NAME = "anki-toolbox-handoff";
+const HANDOFF_DB_VERSION = 1;
+const HANDOFF_STORE_NAME = "pending";
+const HANDOFF_RECORD_KEY = "latest";
+const DEFAULT_HANDOFF_MAX_AGE_MS = 5 * 60 * 1000;
+
+interface PendingHandoffRecord {
+  name: string;
+  type: string;
+  lastModified: number;
+  bytes: ArrayBuffer;
+  createdAt: number;
+}
+
+/**
+ * Fetches the built-in same-origin sample .apkg deck on demand.
+ */
+export async function loadSampleDeckFile(): Promise<File> {
+  const res = await fetch(SAMPLE_DECK_URL);
+  if (!res.ok) {
+    throw new Error(`Could not load sample deck (HTTP ${res.status}).`);
+  }
+  const buffer = await res.arrayBuffer();
+  return new File([buffer], SAMPLE_DECK_FILENAME, {
+    type: "application/octet-stream",
+  });
+}
+
+function openHandoffDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(HANDOFF_DB_NAME, HANDOFF_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(HANDOFF_STORE_NAME)) {
+          db.createObjectStore(HANDOFF_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function isPendingRecord(value: unknown): value is PendingHandoffRecord {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.name === "string" &&
+    candidate.name.length > 0 &&
+    typeof candidate.createdAt === "number" &&
+    candidate.bytes instanceof ArrayBuffer
+  );
+}
+
+/**
+ * Persists a chosen .apkg File locally in IndexedDB for immediate cross-page handoff.
+ */
+export async function savePendingDeckHandoff(file: File): Promise<boolean> {
+  let bytes: ArrayBuffer;
+  try {
+    bytes = await file.arrayBuffer();
+  } catch {
+    return false;
+  }
+
+  const db = await openHandoffDb();
+  if (!db) return false;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDOFF_STORE_NAME, "readwrite");
+      const store = tx.objectStore(HANDOFF_STORE_NAME);
+      const record: PendingHandoffRecord = {
+        name: file.name,
+        type: file.type,
+        lastModified: file.lastModified,
+        bytes,
+        createdAt: Date.now(),
+      };
+      store.put(record, HANDOFF_RECORD_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+/**
+ * Reads and removes the pending local deck handoff from IndexedDB.
+ */
+export async function consumePendingDeckHandoff(
+  maxAgeMs = DEFAULT_HANDOFF_MAX_AGE_MS
+): Promise<File | null> {
+  const db = await openHandoffDb();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDOFF_STORE_NAME, "readwrite");
+      const store = tx.objectStore(HANDOFF_STORE_NAME);
+      const getReq = store.get(HANDOFF_RECORD_KEY);
+      let resolvedFile: File | null = null;
+
+      getReq.onsuccess = () => {
+        const raw = getReq.result as unknown;
+        store.delete(HANDOFF_RECORD_KEY);
+        if (isPendingRecord(raw) && Date.now() - raw.createdAt <= maxAgeMs) {
+          resolvedFile = new File([raw.bytes], raw.name, {
+            type: raw.type || "application/octet-stream",
+            lastModified: raw.lastModified || Date.now(),
+          });
+        }
+      };
+
+      tx.oncomplete = () => {
+        db.close();
+        resolve(resolvedFile);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Checks `?handoff=1` in the URL; only opens IndexedDB when present.
+ */
+export async function consumeHandoffFromLocation(): Promise<File | null> {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("handoff") !== "1") {
+    return null;
+  }
+  params.delete("handoff");
+  const remaining = params.toString();
+  const cleanUrl =
+    window.location.pathname +
+    (remaining ? `?${remaining}` : "") +
+    window.location.hash;
+  window.history.replaceState(null, "", cleanUrl);
+  return consumePendingDeckHandoff();
+}

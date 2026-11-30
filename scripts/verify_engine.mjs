@@ -9,12 +9,13 @@ import {
   fieldChecksum,
   stripHtmlPreservingMediaFilenames,
 } from "../src/engine/anki-text.ts";
+import { compareDeckSnapshots, formatDiffJson, formatDiffMarkdown } from "../src/engine/deck-diff.ts";
 import {
   ApkgSession,
   decompressZstdBounded,
   zstdRawFrame,
 } from "../src/engine/apkg-engine.ts";
-import { parseClozeField, validateClozeEdit } from "../src/engine/cloze.ts";
+import { formatClozeCardText, parseClozeField, validateClozeEdit } from "../src/engine/cloze.ts";
 import { PACKAGE_LIMITS } from "../src/engine/limits.ts";
 import { classifyNotetype, parseTemplateAst } from "../src/engine/notetypes.ts";
 import { BatchEditError, EngineError } from "../src/engine/types.ts";
@@ -377,6 +378,374 @@ assert.throws(
     () => ApkgSession.open(over50MiB, "over-50mib.apkg", SQL),
     (err) => err instanceof EngineError && err.code === "ARCHIVE_TOO_LARGE"
   );
+}
+
+// Built-in Phase 1 sample deck check
+{
+  const samplePath = path.join(root, "public", "samples", "japanese-essentials.apkg");
+  assert.ok(fs.existsSync(samplePath), "Expected public/samples/japanese-essentials.apkg to exist");
+  const sampleBytes = new Uint8Array(fs.readFileSync(samplePath));
+  const sampleSession = ApkgSession.open(sampleBytes, "japanese-essentials.apkg", SQL);
+  const sampleInfo = sampleSession.inspect();
+  assert.equal(sampleInfo.format, "anki21b");
+  assert.equal(sampleInfo.noteCount, 8, "Expected 8 notes in sample deck");
+  assert.equal(sampleInfo.hasScheduling, true, "Expected scheduling in sample deck");
+  assert.ok(sampleInfo.revlogCount >= 2, "Expected >= 2 revlog entries in sample deck");
+  assert.ok(
+    sampleInfo.missingMediaNames.includes("missing-kasa-audio.mp3"),
+    "Expected missing-kasa-audio.mp3 in missingMediaNames"
+  );
+  assert.ok(
+    sampleInfo.missingMediaNames.includes("missing-umbrella-sketch.png"),
+    "Expected missing-umbrella-sketch.png in missingMediaNames"
+  );
+  assert.ok(
+    sampleInfo.editableNoteCount >= 7,
+    `Expected >= 7 editable notes in sample deck, got ${sampleInfo.editableNoteCount}`
+  );
+
+  // Custom multi-field normal notetype classification, topology guard, and getMedia checks
+  const customCls = classifyNotetype(
+    200,
+    "Custom 4-Field Audio",
+    new Uint8Array([0x08, 0x00]),
+    [
+      { ord: 0, name: "Word" },
+      { ord: 1, name: "Meaning" },
+      { ord: 2, name: "Audio" },
+      { ord: 3, name: "Notes" },
+    ],
+    [
+      {
+        ord: 0,
+        name: "Card 1",
+        config: new Uint8Array([
+          0x0a, 0x08, ...Buffer.from("{{Word}}"),
+          0x12, 0x0b, ...Buffer.from("{{Meaning}}"),
+        ]),
+      },
+    ]
+  );
+  assert.equal(customCls.eligibility, "custom");
+
+  const mediaNote = fsrsSession.search({ quickFilter: "media", page: 0, pageSize: 10 }).items[0];
+  assert.ok(mediaNote);
+  const mediaDetail = fsrsSession.getNote(mediaNote.noteId);
+  const availableSound = mediaDetail.fields.flatMap((f) => f.soundRefs).find((r) => r.available);
+  assert.ok(availableSound, "Expected available soundRef on modern-fsrs.apkg media note");
+  const extractedMedia = fsrsSession.getMedia(availableSound.fileName);
+  assert.ok(extractedMedia && extractedMedia.bytes.byteLength > 0);
+  assert.equal(extractedMedia.mimeType, "audio/wav");
+  assert.equal(fsrsSession.getMedia("does-not-exist.mp3"), null);
+
+  const legacySession = ApkgSession.open(readFixture("legacy-anki2.apkg"), "legacy-anki2.apkg", SQL);
+  const legacyMediaNote = legacySession.search({ quickFilter: "media", page: 0, pageSize: 10 }).items[0];
+  if (legacyMediaNote) {
+    const legDetail = legacySession.getNote(legacyMediaNote.noteId);
+    const legSound = legDetail.fields.flatMap((f) => f.soundRefs).find((r) => r.available);
+    if (legSound) {
+      const legBytes = legacySession.getMedia(legSound.fileName);
+      assert.ok(legBytes && legBytes.bytes.byteLength > 0);
+    }
+  }
+
+  // Quick filters & onlyNoteIds search checks
+  const clozeOnly = sampleSession.search({ quickFilter: "cloze", page: 0, pageSize: 50 });
+  assert.ok(clozeOnly.totalMatches >= 1, "Expected at least 1 cloze note in sample deck");
+  assert.ok(clozeOnly.items.every((n) => n.eligibility === "cloze"));
+
+  const mediaOnly = sampleSession.search({ quickFilter: "media", page: 0, pageSize: 50 });
+  assert.ok(mediaOnly.totalMatches >= 1, "Expected at least 1 media note in sample deck");
+  assert.ok(mediaOnly.items.every((n) => n.hasMedia === true));
+
+  const editableOnly = sampleSession.search({ quickFilter: "editable", page: 0, pageSize: 50 });
+  assert.equal(editableOnly.totalMatches, sampleInfo.editableNoteCount);
+
+  const firstId = editableOnly.items[0].noteId;
+  const byId = sampleSession.search({ onlyNoteIds: [firstId], page: 0, pageSize: 50 });
+  assert.equal(byId.totalMatches, 1);
+  assert.equal(byId.items[0].noteId, firstId);
+
+  // Table export checks (CSV with BOM, TSV, JSON, Markdown)
+  const csvRes = sampleSession.exportTable({
+    format: "csv",
+    stripHtml: true,
+    includeTags: true,
+    includeDeck: true,
+    includeNotetype: false,
+    includeStudyState: true,
+    utf8Bom: true,
+  });
+  assert.equal(csvRes.rowCount, 8);
+  assert.equal(csvRes.previewRows.length, 8);
+  assert.equal(csvRes.bytes[0], 0xef);
+  assert.equal(csvRes.bytes[1], 0xbb);
+  assert.equal(csvRes.bytes[2], 0xbf);
+  assert.equal(csvRes.fileName, "japanese-essentials.csv");
+  const csvText = new TextDecoder("utf-8").decode(csvRes.bytes.slice(3));
+  assert.ok(csvText.includes("Deck") && csvText.includes("Tags") && csvText.includes("Study State"));
+
+  const jsonRes = sampleSession.exportTable({
+    format: "json",
+    stripHtml: false,
+    includeTags: false,
+    includeDeck: false,
+    includeNotetype: true,
+    includeStudyState: false,
+    utf8Bom: true,
+  });
+  assert.equal(jsonRes.fileName, "japanese-essentials.json");
+  const parsedJson = JSON.parse(new TextDecoder("utf-8").decode(jsonRes.bytes));
+  assert.equal(Array.isArray(parsedJson), true);
+  assert.equal(parsedJson.length, 8);
+  assert.ok("Note Type" in parsedJson[0]);
+
+  const tsvRes = sampleSession.exportTable({
+    format: "tsv",
+    stripHtml: true,
+    includeTags: false,
+    includeDeck: false,
+    includeNotetype: false,
+    includeStudyState: false,
+    utf8Bom: false,
+  });
+  assert.equal(tsvRes.fileName, "japanese-essentials.tsv");
+  assert.ok(new TextDecoder("utf-8").decode(tsvRes.bytes).includes("\t"));
+
+  const mdRes = sampleSession.exportTable({
+    format: "markdown",
+    stripHtml: true,
+    includeTags: false,
+    includeDeck: false,
+    includeNotetype: false,
+    includeStudyState: false,
+    utf8Bom: false,
+  });
+  assert.equal(mdRes.fileName, "japanese-essentials.md");
+  assert.ok(new TextDecoder("utf-8").decode(mdRes.bytes).startsWith("| "));
+}
+
+{
+  // Stage 2: Deep Inspector Audit, Duplicate filter, Bulk Find & Replace, Deck Diff
+  const m1Audit = ApkgSession.open(readFixture("m1-modern.apkg"), "m1-modern.apkg", SQL);
+  const insp = m1Audit.inspect();
+  assert.ok(insp.cardCount >= 10, "cardCount should reflect package cards");
+  assert.equal(
+    insp.cardStates.newCount +
+      insp.cardStates.learningCount +
+      insp.cardStates.reviewCount +
+      insp.cardStates.suspendedCount +
+      insp.cardStates.buriedCount,
+    insp.cardCount
+  );
+  assert.ok(Array.isArray(insp.unusedMediaNames));
+  assert.ok(Array.isArray(insp.largestMediaFiles));
+
+  // Preview bulk find & replace: valid replacement on editable notes + readonly untouched
+  const replacePreview = m1Audit.previewBulkReplace({
+    find: "the ",
+    replace: "the stage2 ",
+    matchCase: true,
+    wholeWord: false,
+    useRegex: false,
+    scope: "all",
+    fieldTarget: "all",
+  });
+  assert.equal(replacePreview.valid, true);
+  assert.ok(replacePreview.matchedNotesCount >= 1, "Expected bulk replace matches on editable notes");
+  assert.ok(replacePreview.skippedReadonlyCount >= 1, "Expected readonly notes to be skipped in bulk replace");
+  assert.equal(replacePreview.validationErrors.length, 0);
+
+  // Invalid Cloze deletion introduced by bulk replace must be rejected cleanly
+  const badClozePreview = m1Audit.previewBulkReplace({
+    find: "{{c1::",
+    replace: "{{bad::",
+    matchCase: true,
+    wholeWord: false,
+    useRegex: false,
+    scope: "filtered",
+    fieldTarget: "all",
+    quickFilter: "cloze",
+  });
+  assert.equal(badClozePreview.valid, false);
+  assert.ok(
+    badClozePreview.validationErrors.length >= 1,
+    "Invalid Cloze bulk edit must be rejected by validateBatch"
+  );
+
+  // Duplicate detection + duplicates quickFilter check
+  const dupSession = ApkgSession.open(readFixture("m1-modern.apkg"), "m1-modern.apkg", SQL);
+  const dupCandidates = dupSession.search({ quickFilter: "editable", page: 0, pageSize: 10 }).items;
+  assert.ok(dupCandidates.length >= 2);
+  const n1 = dupSession.getNote(dupCandidates[0].noteId);
+  const n2 = dupSession.getNote(dupCandidates[1].noteId);
+  const { bytes: modifiedBytes } = await dupSession.exportBatch([
+    {
+      noteId: n2.noteId,
+      fieldIndex: 0,
+      newValue: n1.fields[0].value,
+    },
+  ]);
+  const reopened = ApkgSession.open(modifiedBytes, "m1-dup.apkg", SQL);
+  const reopenedInsp = reopened.inspect();
+  assert.ok(reopenedInsp.duplicateNoteCount >= 2, "Expected duplicate note detection when first field matches");
+  const dupList = reopened.search({ quickFilter: "duplicates", page: 0, pageSize: 20 });
+  assert.ok(dupList.totalMatches >= 2, "Expected duplicates quickFilter to return duplicate notes");
+  assert.ok(dupList.items.every((item) => item.isDuplicate));
+
+  // Deck diff between original and modified m1-modern (GUID match + first-field match)
+  const snapA = m1Audit.extractDiffSnapshot();
+  const snapB = reopened.extractDiffSnapshot();
+
+  const diffGuid = compareDeckSnapshots(snapA, snapB, "guid");
+  assert.equal(diffGuid.modifiedCount, 1);
+  assert.equal(diffGuid.addedCount, 0);
+  assert.equal(diffGuid.removedCount, 0);
+
+  const md = formatDiffMarkdown(diffGuid);
+  assert.ok(md.includes("# Anki Deck Diff Report"));
+  const jsonText = formatDiffJson(diffGuid);
+  const parsedJson = JSON.parse(jsonText);
+  assert.equal(parsedJson.modifiedCount, 1);
+
+  const diffFirstField = compareDeckSnapshots(snapA, snapB, "first-field");
+  assert.ok(diffFirstField.addedCount >= 0 && diffFirstField.removedCount >= 0);
+
+  // AST-based Cloze preview formatter checks (nested, MathJax braces, escaped hints)
+  assert.equal(
+    formatClozeCardText("{{c1::outer {{c2::inner}}}}", 2, false),
+    "outer <mark>[...]</mark>"
+  );
+  assert.equal(
+    formatClozeCardText("{{c1::outer {{c2::inner}}}}", 1, false),
+    "<mark>[...]</mark>"
+  );
+  assert.equal(
+    formatClozeCardText("{{c1::outer {{c2::inner}}}}", 2, true),
+    "outer <mark>inner</mark>"
+  );
+  assert.equal(
+    formatClozeCardText("Value: {{c1::\\(\\frac{1}{2}\\)::frac}}", 1, false),
+    "Value: <mark>[frac]</mark>"
+  );
+  assert.equal(
+    formatClozeCardText("Value: {{c1::\\(\\frac{1}{2}\\)::frac}}", 1, true),
+    "Value: <mark>\\(\\frac{1}{2}\\)</mark>"
+  );
+  assert.equal(
+    formatClozeCardText("{{c1::run::<verb>}}", 1, false),
+    "<mark>[&lt;verb&gt;]</mark>"
+  );
+
+  // Deck Diff: moved note detection & first-field duplicate pairing without index shift
+  const movedA = {
+    ...snapA,
+    notes: [
+      {
+        noteId: 1,
+        guid: "g-move",
+        deckName: "Deck One",
+        notetypeName: "Basic",
+        fieldNames: ["Front", "Back"],
+        fields: ["apple", "pomme"],
+        tags: [],
+        previewFront: "apple",
+        previewBackOrText: "pomme",
+      },
+      {
+        noteId: 2,
+        guid: "g-dup-1",
+        deckName: "Deck One",
+        notetypeName: "Basic",
+        fieldNames: ["Front", "Back"],
+        fields: ["same", "first meaning"],
+        tags: [],
+        previewFront: "same",
+        previewBackOrText: "first meaning",
+      },
+      {
+        noteId: 3,
+        guid: "g-dup-2",
+        deckName: "Deck One",
+        notetypeName: "Basic",
+        fieldNames: ["Front", "Back"],
+        fields: ["same", "second meaning"],
+        tags: [],
+        previewFront: "same",
+        previewBackOrText: "second meaning",
+      },
+    ],
+  };
+  const movedB = {
+    ...snapA,
+    deckNames: ["Deck One", "Deck Two"],
+    notes: [
+      {
+        noteId: 1,
+        guid: "g-move",
+        deckName: "Deck Two",
+        notetypeName: "Basic",
+        fieldNames: ["Front", "Back"],
+        fields: ["apple", "pomme"],
+        tags: [],
+        previewFront: "apple",
+        previewBackOrText: "pomme",
+      },
+      {
+        noteId: 3,
+        guid: "g-dup-2",
+        deckName: "Deck One",
+        notetypeName: "Basic",
+        fieldNames: ["Front", "Back"],
+        fields: ["same", "second meaning"],
+        tags: [],
+        previewFront: "same",
+        previewBackOrText: "second meaning",
+      },
+    ],
+  };
+  const movedDiff = compareDeckSnapshots(movedA, movedB, "first-field");
+  assert.equal(movedDiff.movedCount, 1, "Moving deck without field/tag edits must count as moved");
+  assert.equal(movedDiff.removedCount, 1, "Deleting first duplicate must remove 1 note");
+  assert.equal(movedDiff.modifiedCount, 0, "Surviving duplicate must not falsely appear modified");
+  assert.equal(movedDiff.unchangedCount, 1);
+  assert.equal(movedDiff.entries.find((e) => e.kind === "moved")?.deckAfter, "Deck Two");
+  assert.ok(formatDiffMarkdown(movedDiff).includes("Deck moved:"));
+
+  // exportBatch with edit matching original returns noop
+  const noopByEqual = await dupSession.exportBatch([
+    { noteId: n1.noteId, fieldIndex: 0, newValue: n1.fields[0].value },
+  ]);
+  assert.equal(noopByEqual.mode, "noop");
+  assert.ok(noopByEqual.fileName.endsWith(".noop.apkg"));
+
+  // Draft-aware search finds updated text and leaves exportNoop untouched
+  const origBytesHex = sha256(readFixture("m1-modern.apkg"));
+  const draftSearch = dupSession.search({
+    query: "unique-draft-token-xyz",
+    currentDrafts: [
+      {
+        noteId: n1.noteId,
+        fieldIndex: 1,
+        newValue: `${n1.fields[1].value} unique-draft-token-xyz`,
+      },
+    ],
+    page: 0,
+    pageSize: 10,
+  });
+  assert.equal(draftSearch.totalMatches, 1);
+  assert.ok(draftSearch.items[0].previewBackOrText.includes("unique-draft-token-xyz"));
+  assert.equal(sha256((await dupSession.exportNoop()).bytes), origBytesHex);
+
+  // Repeated getMedia hits LRU cache and returns independent byte buffers
+  const mediaName = m1Audit.inspect().largestMediaFiles.find((m) => m.referenced)?.name;
+  if (mediaName) {
+    const mA = m1Audit.getMedia(mediaName);
+    const mB = m1Audit.getMedia(mediaName);
+    assert.ok(mA && mB);
+    assert.notEqual(mA.bytes.buffer, mB.bytes.buffer);
+    assert.equal(sha256(mA.bytes), sha256(mB.bytes));
+  }
 }
 
 console.log("ALL ENGINE & BOUNDARY CHECKS PASSED");

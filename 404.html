@@ -3,13 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var s = localStorage.getItem("anki-toolbox-color-scheme");
+        if (s === "light" || s === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = s;
+        }
+      } catch (e) {}
+    </script>
     <meta name="robots" content="noindex" />
     <meta
       name="description"
-      content="Page not found on Anki Toolbox. Open the Anki Deck Editor or Anki Deck Inspector."
+      content="Page not found on Anki Toolbox. Open the Anki Deck Editor, Deck Inspector, or APKG to CSV converter."
     />
     <title>Page Not Found | Anki Toolbox</title>
-    <link rel="icon" href="data:," />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
@@ -40,8 +49,55 @@
             <li><a href="/">Overview</a></li>
             <li><a href="/anki-deck-editor/">Deck Editor</a></li>
             <li><a href="/anki-deck-inspector/">Deck Inspector</a></li>
+            <li><a href="/anki-apkg-to-csv/">APKG to CSV</a></li>
+            <li><a href="/anki-deck-diff/">Deck Diff</a></li>
           </ul>
         </nav>
+
+        <div class="theme-menu-wrap">
+          <button
+            id="theme-toggle"
+            class="theme-toggle"
+            type="button"
+            popovertarget="theme-menu"
+            popovertargetaction="toggle"
+            aria-controls="theme-menu"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-label="Theme: Auto"
+            title="Theme"
+          >
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+            </svg>
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+            </svg>
+          </button>
+          <div id="theme-menu" class="theme-menu" role="menu" popover="auto" aria-label="Color theme">
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="dark" aria-checked="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+              </svg>
+              <span>Dark Mode</span>
+            </button>
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="light" aria-checked="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+              </svg>
+              <span>Light Mode</span>
+            </button>
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="auto" aria-checked="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <path d="M8 21h8M12 17v4" />
+              </svg>
+              <span>Auto</span>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -54,6 +110,8 @@
         <div class="panel-card-actions">
           <a class="button button-primary" href="/anki-deck-editor/">Open Deck Editor</a>
           <a class="button button-outline" href="/anki-deck-inspector/">Open Deck Inspector</a>
+          <a class="button button-outline" href="/anki-apkg-to-csv/">APKG to CSV</a>
+          <a class="button button-outline" href="/anki-deck-diff/">Deck Diff</a>
           <a class="button button-outline" href="/">Back to Overview</a>
         </div>
       </section>
@@ -65,6 +123,8 @@
         <a href="/">Overview</a>
         <a href="/anki-deck-editor/">Deck Editor</a>
         <a href="/anki-deck-inspector/">Deck Inspector</a>
+        <a href="/anki-apkg-to-csv/">APKG to CSV</a>
+        <a href="/anki-deck-diff/">Deck Diff</a>
       </nav>
     </footer>
 

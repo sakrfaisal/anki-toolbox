@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var s = localStorage.getItem("anki-toolbox-color-scheme");
+        if (s === "light" || s === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = s;
+        }
+      } catch (e) {}
+    </script>
+    <meta
+      name="description"
+      content="Compare two Anki .apkg decks side by side in your browser. Spot added, removed, and edited cards, tag updates, media changes, and export Markdown changelogs."
+    />
+    <title>Anki Deck Diff | Compare Two APKG Decks Locally</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link">Skip to main content</a>
+
+    <header class="masthead" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Anki Toolbox</span>
+        </a>
+
+        <div class="privacy">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span>Processing stays on your device</span>
+        </div>
+
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+            aria-expanded="false"
+          >
+            <span>Menu</span>
+          </button>
+          <ul id="site-menu" class="site-menu" popover="auto">
+            <li><a href="/">Overview</a></li>
+            <li><a href="/anki-deck-editor/">Deck Editor</a></li>
+            <li><a href="/anki-deck-inspector/">Deck Inspector</a></li>
+            <li><a href="/anki-apkg-to-csv/">APKG to CSV</a></li>
+            <li><a href="/anki-deck-diff/" aria-current="page">Deck Diff</a></li>
+          </ul>
+        </nav>
+
+        <div class="theme-menu-wrap">
+          <button
+            id="theme-toggle"
+            class="theme-toggle"
+            type="button"
+            popovertarget="theme-menu"
+            popovertargetaction="toggle"
+            aria-controls="theme-menu"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-label="Theme: Auto"
+            title="Theme"
+          >
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+            </svg>
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+            </svg>
+          </button>
+          <div id="theme-menu" class="theme-menu" role="menu" popover="auto" aria-label="Color theme">
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="dark" aria-checked="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+              </svg>
+              <span>Dark Mode</span>
+            </button>
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="light" aria-checked="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+              </svg>
+              <span>Light Mode</span>
+            </button>
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="auto" aria-checked="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <path d="M8 21h8M12 17v4" />
+              </svg>
+              <span>Auto</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="workstation" id="main-content" tabindex="-1">
+      <section class="library-hero library-hero-compact" id="diff-hero" aria-labelledby="diff-heading">
+        <div class="hero-content">
+          <div>
+            <h1 id="diff-heading">Anki Deck Diff</h1>
+            <p class="subtitle">
+              Compare two <code>.apkg</code> versions locally to see added, removed, and edited cards, tag updates, and media changes before importing.
+            </p>
+          </div>
+
+          <div class="diff-upload-grid">
+            <div class="file-field dropzone-surface dropzone-hero" id="drop-zone-a">
+              <div class="dropzone-head">
+                <svg class="dropzone-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <label for="apkg-file-a">Deck A (Original)</label>
+              </div>
+              <div class="file-picker-control">
+                <span class="file-picker-btn" id="file-picker-cta-a" aria-hidden="true">Choose Deck A</span>
+                <span class="file-picker-name" id="file-picker-name-a" data-has-file="false">No file selected</span>
+                <input
+                  type="file"
+                  id="apkg-file-a"
+                  name="apkg-file-a"
+                  accept=".apkg,.colpkg"
+                />
+              </div>
+            </div>
+
+            <div class="file-field dropzone-surface dropzone-hero" id="drop-zone-b">
+              <div class="dropzone-head">
+                <svg class="dropzone-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <label for="apkg-file-b">Deck B (Updated)</label>
+              </div>
+              <div class="file-picker-control">
+                <span class="file-picker-btn" id="file-picker-cta-b" aria-hidden="true">Choose Deck B</span>
+                <span class="file-picker-name" id="file-picker-name-b" data-has-file="false">No file selected</span>
+                <input
+                  type="file"
+                  id="apkg-file-b"
+                  name="apkg-file-b"
+                  accept=".apkg,.colpkg"
+                />
+              </div>
+            </div>
+          </div>
+
+          <p class="privacy-proof privacy-proof-hero">
+            Both files are compared inside your browser — never uploaded (up to 50 MiB each). Closing this tab clears the comparison; your original files stay untouched.
+          </p>
+
+          <div class="diff-hero-controls">
+            <div class="diff-match-wrap">
+              <label for="match-mode-select">Match notes by</label>
+              <select id="match-mode-select" name="matchMode">
+                <option value="guid">Same deck updates (Note ID)</option>
+                <option value="first-field">Different exports (First field text)</option>
+              </select>
+            </div>
+            <button type="button" id="compare-decks-btn" class="button button-lime" disabled>
+              Compare decks
+            </button>
+            <button type="button" id="swap-decks-btn" class="button button-quiet" disabled>
+              Swap A/B
+            </button>
+            <button type="button" id="try-sample-diff-btn" class="button button-quiet">
+              Try sample diff
+            </button>
+            <button type="button" id="clear-diff-btn" class="button button-quiet" hidden disabled>
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <aside class="hero-stat-panel" aria-label="What Deck Diff compares">
+          <h2>Compare safely before importing</h2>
+          <ul>
+            <li>Word-level field diffs plus added and removed tags</li>
+            <li>New, deleted, and untouched note counts with deck &amp; media deltas</li>
+            <li>Export a clean Markdown changelog or JSON report in one click</li>
+          </ul>
+        </aside>
+      </section>
+
+      <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
+
+      <section id="error-card" class="panel-card error-guidance-card" aria-labelledby="error-card-title" hidden></section>
+
+      <div id="diff-results-shell" class="inspector-shell" hidden>
+        <section class="stats-grid" aria-label="Comparison summary">
+          <article class="stat-card">
+            <span class="stat-label">Modified notes</span>
+            <strong class="stat-value" id="diff-stat-modified"></strong>
+            <span class="stat-detail" id="diff-stat-tags"></span>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">Added notes</span>
+            <strong class="stat-value" id="diff-stat-added"></strong>
+            <span class="stat-detail" id="diff-stat-deck-b"></span>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">Removed notes</span>
+            <strong class="stat-value" id="diff-stat-removed"></strong>
+            <span class="stat-detail" id="diff-stat-deck-a"></span>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">Unchanged notes</span>
+            <strong class="stat-value" id="diff-stat-unchanged"></strong>
+            <span class="stat-detail" id="diff-stat-match-mode"></span>
+          </article>
+          <article class="stat-card">
+            <span class="stat-label">Media deltas</span>
+            <strong class="stat-value" id="diff-stat-media"></strong>
+            <span class="stat-detail" id="diff-stat-structure"></span>
+          </article>
+        </section>
+
+        <details id="diff-tech-details" class="tech-details">
+          <summary>Technical package details</summary>
+        </details>
+
+        <section id="diff-deltas-card" class="panel-card" aria-labelledby="diff-deltas-heading" hidden>
+          <div class="panel-heading">
+            <h2 id="diff-deltas-heading">Deck, note type, and media changes</h2>
+          </div>
+          <div id="diff-deltas-body" class="diff-deltas-grid"></div>
+        </section>
+
+        <section class="toolbar-card" aria-label="Filter diff entries">
+          <div class="toolbar-meta">
+            <div class="filter-chips" id="diff-filter-chips" role="group" aria-label="Change type filter">
+              <button type="button" class="filter-chip" data-diff-filter="all" aria-pressed="true">All changes</button>
+              <button type="button" class="filter-chip" data-diff-filter="modified" aria-pressed="false">Modified</button>
+              <button type="button" class="filter-chip" data-diff-filter="added" aria-pressed="false">Added</button>
+              <button type="button" class="filter-chip" data-diff-filter="removed" aria-pressed="false">Removed</button>
+              <button type="button" class="filter-chip" data-diff-filter="tags-only" aria-pressed="false">Tags only</button>
+              <button type="button" class="filter-chip" data-diff-filter="moved" aria-pressed="false">Moved</button>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" id="download-diff-md-btn" class="button button-primary button-small">
+                Download Markdown Changelog
+              </button>
+              <button type="button" id="download-diff-json-btn" class="button button-outline button-small">
+                Download JSON Report
+              </button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="diff-search-input">Filter changes by card text, field name, or tag</label>
+            <input
+              type="search"
+              id="diff-search-input"
+              placeholder="Search changed notes…"
+              autocomplete="off"
+            />
+          </div>
+        </section>
+
+        <section class="panel-card" aria-labelledby="diff-entries-heading">
+          <div class="panel-heading">
+            <h2 id="diff-entries-heading">Note changes</h2>
+            <span class="hint" id="diff-entries-summary"></span>
+          </div>
+          <p id="diff-empty-msg" class="notice-box" hidden>
+            No matching differences found between these packages.
+          </p>
+          <div id="diff-entries-list" class="diff-review-list"></div>
+          <div class="panel-card-actions" id="diff-load-more-wrap" hidden>
+            <button type="button" id="diff-load-more-btn" class="button button-outline">
+              Show more changes
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <section class="faq-section" aria-labelledby="diff-faq-heading">
+        <h2 id="diff-faq-heading">Frequently asked questions</h2>
+        <div class="faq-list">
+          <details>
+            <summary>Should I match notes by GUID or by first field?</summary>
+            <p>
+              Use <strong>Note GUID</strong> when comparing an updated export of the same shared deck (including before/after edits from Anki Toolbox). Switch to <strong>First field text</strong> when comparing two independently created decks whose notes do not share Anki GUIDs.
+            </p>
+          </details>
+          <details>
+            <summary>How does Deck Diff handle large packages without running out of memory?</summary>
+            <p>
+              The Web Worker inspects Deck A, extracts only a lightweight text snapshot, and discards Deck A's raw archive bytes before opening Deck B, keeping peak browser memory low.
+            </p>
+          </details>
+          <details>
+            <summary>Are either of my .apkg files uploaded to a server?</summary>
+            <p>
+              No. Both packages are parsed and compared completely inside your browser tab with zero network uploads.
+            </p>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <span>Anki Toolbox — client-side <code>.apkg</code> diff tool</span>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="/">Overview</a>
+        <a href="/anki-deck-editor/">Deck Editor</a>
+        <a href="/anki-deck-inspector/">Deck Inspector</a>
+        <a href="/anki-apkg-to-csv/">APKG to CSV</a>
+        <a href="/anki-deck-diff/" aria-current="page">Deck Diff</a>
+      </nav>
+    </footer>
+
+    <script type="module" src="/src/diff-tool/main.ts"></script>
+  </body>
+</html>

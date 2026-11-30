@@ -13,6 +13,7 @@ export interface NotetypeTemplateInfo {
   name: string;
   qFormat: string;
   aFormat: string;
+  rendersQuestion?: (nonempty: Set<string>) => boolean;
 }
 
 export interface NotetypeClassification {
@@ -334,15 +335,13 @@ export function classifyNotetype(
   }
 
   if (kind === "cloze") {
-    if (fieldNames.length < 1 || fieldNames.length > 2) {
-      return makeReadonly(
-        `Cloze notetypes with ${fieldNames.length} fields are read-only (expected 1 or 2 fields).`
-      );
+    if (fieldNames.length < 1) {
+      return makeReadonly("Cloze notetype has no fields.");
     }
     if (parsedTemplates.length !== 1) {
       return makeReadonly("Cloze notetypes with multiple card templates are read-only.");
     }
-    const [f0, f1] = fieldNames;
+    const [f0] = fieldNames;
     const { q, a } = parsedTemplates[0];
     if (q.clozeFields.length !== 1 || q.clozeFields[0] !== f0) {
       return makeReadonly("Cloze front template must use {{cloze:...}} on Field 1.");
@@ -353,8 +352,7 @@ export function classifyNotetype(
     if (!a.clozeFields.includes(f0) && !a.hasFrontSide) {
       return makeReadonly("Cloze back template does not render the cloze field.");
     }
-    const allowedBackFields = f1 !== undefined ? [f0, f1] : [f0];
-    if (!isSubset(a.referencedFields, allowedBackFields)) {
+    if (!isSubset(a.referencedFields, fieldNames)) {
       return makeReadonly("Cloze back template references unsupported fields.");
     }
     return {
@@ -365,7 +363,10 @@ export function classifyNotetype(
       originalStockKind: cfg.originalStockKind,
       eligibility: "cloze",
       fieldNames,
-      templates: sortedTemplates,
+      templates: sortedTemplates.map((t, idx) => ({
+        ...t,
+        rendersQuestion: parsedTemplates[idx].q.renders,
+      })),
     };
   }
 
@@ -375,6 +376,15 @@ export function classifyNotetype(
       return makeReadonly("Normal notetype template unexpectedly uses {{cloze:...}}.");
     }
   }
+
+  if (fieldNames.length === 0) {
+    return makeReadonly(`Notetype "${name}" has no fields.`);
+  }
+
+  const templatesWithRenderer = sortedTemplates.map((t, idx) => ({
+    ...t,
+    rendersQuestion: parsedTemplates[idx].q.renders,
+  }));
 
   if (fieldNames.length === 2 && parsedTemplates.length === 1) {
     const [f0, f1] = fieldNames;
@@ -395,10 +405,9 @@ export function classifyNotetype(
         originalStockKind: cfg.originalStockKind,
         eligibility: "basic",
         fieldNames,
-        templates: sortedTemplates,
+        templates: templatesWithRenderer,
       };
     }
-    return makeReadonly("2-field template structure does not match standard Basic.");
   }
 
   if (fieldNames.length === 2 && parsedTemplates.length === 2) {
@@ -429,10 +438,9 @@ export function classifyNotetype(
         originalStockKind: cfg.originalStockKind,
         eligibility: "basic-reversed",
         fieldNames,
-        templates: sortedTemplates,
+        templates: templatesWithRenderer,
       };
     }
-    return makeReadonly("2-field 2-template structure does not match Basic (and reversed).");
   }
 
   if (fieldNames.length === 3 && parsedTemplates.length === 2) {
@@ -465,17 +473,21 @@ export function classifyNotetype(
         originalStockKind: cfg.originalStockKind,
         eligibility: "basic-optional-reversed",
         fieldNames,
-        templates: sortedTemplates,
+        templates: templatesWithRenderer,
       };
     }
-    return makeReadonly(
-      "3-field 2-template structure does not match Basic (optional reversed)."
-    );
   }
 
-  return makeReadonly(
-    `Custom notetype "${name}" (${fieldNames.length} fields, ${parsedTemplates.length} templates) is read-only.`
-  );
+  return {
+    id,
+    name,
+    kind,
+    sortFieldIdx: cfg.sortFieldIdx,
+    originalStockKind: cfg.originalStockKind,
+    eligibility: "custom",
+    fieldNames,
+    templates: templatesWithRenderer,
+  };
 }
 
 /**
@@ -558,7 +570,21 @@ export function evaluateNoteEligibility(
     }
     return {
       eligibility: "cloze",
-      editableFieldIndices: fields.length === 2 ? [0, 1] : [0],
+      editableFieldIndices: fields.map((_, idx) => idx),
+      lockedFieldIndices: [],
+      lockReasons: {},
+    };
+  }
+
+  if (nt.eligibility === "custom") {
+    if (cardOrds.some((ord) => ord < 0 || ord >= nt.templates.length)) {
+      return makeReadonly(
+        "Note card ordinals do not match its notetype templates."
+      );
+    }
+    return {
+      eligibility: "custom",
+      editableFieldIndices: fields.map((_, idx) => idx),
       lockedFieldIndices: [],
       lockReasons: {},
     };
@@ -594,4 +620,38 @@ export function evaluateNoteEligibility(
       2: `Field "${addReverseName}" is locked so reverse card topology stays intact.`,
     },
   };
+}
+
+/**
+ * Verifies that editing a custom normal note neither empties an existing card's front
+ * template nor causes a previously blank card template to start rendering a missing card.
+ */
+export function validateCustomNoteTopology(
+  templates: readonly NotetypeTemplateInfo[],
+  fieldNames: readonly string[],
+  beforeFields: readonly string[],
+  afterFields: readonly string[],
+  cardOrds: readonly number[]
+): string | null {
+  const beforeNonempty = new Set<string>();
+  const afterNonempty = new Set<string>();
+  for (let i = 0; i < fieldNames.length; i++) {
+    const name = fieldNames[i];
+    if (!fieldIsEmpty(beforeFields[i] ?? "")) beforeNonempty.add(name);
+    if (!fieldIsEmpty(afterFields[i] ?? "")) afterNonempty.add(name);
+  }
+
+  const existingOrds = new Set(cardOrds);
+  for (const t of templates) {
+    if (!t.rendersQuestion) continue;
+    const wasRendered = t.rendersQuestion(beforeNonempty);
+    const nowRendered = t.rendersQuestion(afterNonempty);
+    if (existingOrds.has(t.ord) && wasRendered && !nowRendered) {
+      return `Edit would leave card template "${t.name}" empty and break existing card topology.`;
+    }
+    if (!existingOrds.has(t.ord) && !wasRendered && nowRendered) {
+      return `Edit would require generating a new card for template "${t.name}", which is not supported in-place.`;
+    }
+  }
+  return null;
 }

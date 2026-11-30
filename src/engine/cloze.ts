@@ -5,6 +5,10 @@ export interface ClozeAstNode {
   numbers: number[];
   hiddenText: string;
   hint?: string;
+  start: number;
+  end: number;
+  contentStart: number;
+  contentEnd: number;
   children: ClozeAstNode[];
 }
 
@@ -23,6 +27,7 @@ export interface ClozeParseResult {
 
 interface ClozeFrame {
   numbers: number[];
+  openStart: number;
   contentStart: number;
   hintSepOffset: number;
   inMathjax: boolean;
@@ -110,9 +115,8 @@ export function parseClozeField(text: string): ClozeParseResult {
   const closeTopFrame = (closePos: number) => {
     const frame = stack.pop()!;
     const hasHint = frame.hintSepOffset !== -1;
-    const hiddenText = hasHint
-      ? text.slice(frame.contentStart, frame.hintSepOffset)
-      : text.slice(frame.contentStart, closePos);
+    const contentEnd = hasHint ? frame.hintSepOffset : closePos;
+    const hiddenText = text.slice(frame.contentStart, contentEnd);
     const hint = hasHint ? text.slice(frame.hintSepOffset + 2, closePos) : undefined;
 
     if (hiddenText.trim().length === 0) {
@@ -123,6 +127,10 @@ export function parseClozeField(text: string): ClozeParseResult {
       numbers: frame.numbers,
       hiddenText,
       hint,
+      start: frame.openStart,
+      end: closePos + 2,
+      contentStart: frame.contentStart,
+      contentEnd,
       children: frame.children,
     };
     const parent = stack[stack.length - 1];
@@ -174,6 +182,7 @@ export function parseClozeField(text: string): ClozeParseResult {
           }
           stack.push({
             numbers,
+            openStart: pos,
             contentStart: pos + m[0].length,
             hintSepOffset: -1,
             inMathjax: true,
@@ -286,6 +295,7 @@ export function parseClozeField(text: string): ClozeParseResult {
       }
       stack.push({
         numbers,
+        openStart: pos,
         contentStart: pos + m[0].length,
         hintSepOffset: -1,
         inMathjax: false,
@@ -397,4 +407,57 @@ export function validateClozeEdit(
   }
 
   return { valid: true };
+}
+
+function escapeHintText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/**
+ * Renders a Cloze field for a given 1-based card number using AST spans so nested
+ * deletions, MathJax braces, and outer HTML tags stay intact.
+ */
+export function formatClozeCardText(
+  raw: string,
+  activeCardNum: number,
+  revealed: boolean
+): string {
+  const parsed = parseClozeField(raw);
+  if (!parsed.valid || parsed.nodes.length === 0) return raw;
+
+  const renderSpan = (
+    spanStart: number,
+    spanEnd: number,
+    nodes: readonly ClozeAstNode[]
+  ): string => {
+    let out = "";
+    let cursor = spanStart;
+    for (const node of nodes) {
+      if (node.start > cursor) {
+        out += raw.slice(cursor, node.start);
+      }
+      const inner = renderSpan(node.contentStart, node.contentEnd, node.children);
+      if (node.numbers.includes(activeCardNum)) {
+        if (revealed) {
+          out += `<mark>${inner}</mark>`;
+        } else if (node.hint) {
+          out += `<mark>[${escapeHintText(node.hint)}]</mark>`;
+        } else {
+          out += "<mark>[...]</mark>";
+        }
+      } else {
+        out += inner;
+      }
+      cursor = node.end;
+    }
+    if (cursor < spanEnd) {
+      out += raw.slice(cursor, spanEnd);
+    }
+    return out;
+  };
+
+  return renderSpan(0, raw.length, parsed.nodes);
 }

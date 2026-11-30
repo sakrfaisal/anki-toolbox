@@ -20,7 +20,7 @@ function assertExists(filePath, message) {
 function startPreviewServer() {
   return spawn(
     process.execPath,
-    [path.join(root, "node_modules/vite/bin/vite.js"), "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"],
+    [path.join(root, "node_modules/vite/bin/vite.js"), "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort", "--bypass-lock"],
     { cwd: root, stdio: ["ignore", "pipe", "pipe"] }
   );
 }
@@ -75,6 +75,8 @@ function verifyStaticOutputs(expectedOrigin) {
     `${expectedOrigin}/`,
     `${expectedOrigin}/anki-deck-editor/`,
     `${expectedOrigin}/anki-deck-inspector/`,
+    `${expectedOrigin}/anki-apkg-to-csv/`,
+    `${expectedOrigin}/anki-deck-diff/`,
   ];
   const locs = Array.from(sitemapXml.matchAll(/<loc>([^<]+)<\/loc>/g)).map((m) => m[1]);
   assert.deepEqual(locs, expectedLocs, "sitemap.xml must list exact canonical URLs only");
@@ -84,13 +86,17 @@ function verifyStaticOutputs(expectedOrigin) {
   assert.ok(notFoundHtml.includes('content="noindex"'), "404.html must have noindex");
   assert.ok(notFoundHtml.includes('href="/anki-deck-editor/"'));
   assert.ok(notFoundHtml.includes('href="/anki-deck-inspector/"'));
+  assert.ok(notFoundHtml.includes('href="/anki-deck-diff/"'));
+  assert.ok(notFoundHtml.includes('href="/anki-apkg-to-csv/"'));
 }
 
 async function verifyPreviewCrawlability(expectedOrigin) {
   const routes = [
-    { path: "/", linksTo: ["/anki-deck-editor/", "/anki-deck-inspector/"] },
-    { path: "/anki-deck-editor/", linksTo: ["/", "/anki-deck-inspector/"] },
-    { path: "/anki-deck-inspector/", linksTo: ["/", "/anki-deck-editor/"] },
+    { path: "/", linksTo: ["/anki-deck-editor/", "/anki-deck-inspector/", "/anki-deck-diff/", "/anki-apkg-to-csv/"] },
+    { path: "/anki-deck-editor/", linksTo: ["/", "/anki-deck-inspector/", "/anki-deck-diff/", "/anki-apkg-to-csv/"] },
+    { path: "/anki-deck-inspector/", linksTo: ["/", "/anki-deck-editor/", "/anki-deck-diff/", "/anki-apkg-to-csv/"] },
+    { path: "/anki-deck-diff/", linksTo: ["/", "/anki-deck-editor/", "/anki-deck-inspector/", "/anki-apkg-to-csv/"] },
+    { path: "/anki-apkg-to-csv/", linksTo: ["/", "/anki-deck-editor/", "/anki-deck-inspector/", "/anki-deck-diff/"] },
   ];
 
   const titles = new Set();
@@ -102,6 +108,24 @@ async function verifyPreviewCrawlability(expectedOrigin) {
     const html = await res.text();
 
     assert.ok(html.includes('<html lang="en">'), `${route.path} must declare lang="en"`);
+    assert.ok(html.includes('href="/favicon.svg"'), `${route.path} must link /favicon.svg`);
+    assert.ok(
+      html.includes('<meta name="color-scheme" content="light dark"'),
+      `${route.path} must declare color-scheme meta`
+    );
+
+    const ldJsonMatch = /<script type="application\/ld\+json">([\s\S]*?)<\/script>/i.exec(html);
+    assert.ok(ldJsonMatch, `${route.path} must contain JSON-LD structured data`);
+    const ldJson = JSON.parse(ldJsonMatch[1]);
+    assert.ok(Array.isArray(ldJson["@graph"]), `${route.path} JSON-LD must include @graph`);
+    assert.ok(
+      ldJson["@graph"].some((n) => n["@type"] === "WebApplication"),
+      `${route.path} JSON-LD must include WebApplication`
+    );
+    assert.ok(
+      ldJson["@graph"].some((n) => n["@type"] === "FAQPage" && Array.isArray(n.mainEntity) && n.mainEntity.length >= 3),
+      `${route.path} JSON-LD must include FAQPage with questions`
+    );
     const title = extractTag(html, /<title>([^<]+)<\/title>/i);
     const desc = extractTag(html, /<meta\s+name="description"\s+content="([^"]+)"/i);
     const canonical = extractTag(html, /<link\s+rel="canonical"\s+href="([^"]+)"/i);

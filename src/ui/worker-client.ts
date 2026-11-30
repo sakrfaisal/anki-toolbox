@@ -1,12 +1,20 @@
 import type {
   BatchNoteEdit,
   BatchValidationResult,
+  BulkReplacePreviewResult,
+  BulkReplaceRequest,
+  DeckDiffMatchMode,
+  DeckDiffReport,
   EngineErrorCode,
   ExportResult,
   FieldEditError,
+  MediaFileResult,
   NoteDetail,
   NoteListItem,
   PackageInspection,
+  SearchQuickFilter,
+  TableExportOptions,
+  TableExportResult,
   WorkerRequest,
   WorkerResponse,
 } from "../engine/types.ts";
@@ -126,6 +134,9 @@ export class ApkgWorkerClient {
     query: string;
     deckFilter?: string;
     notetypeFilter?: string;
+    quickFilter?: SearchQuickFilter;
+    onlyNoteIds?: number[];
+    currentDrafts?: BatchNoteEdit[];
     page: number;
     pageSize: number;
   }): Promise<WorkerSearchResult> {
@@ -137,6 +148,9 @@ export class ApkgWorkerClient {
       query: params.query,
       deckFilter: params.deckFilter,
       notetypeFilter: params.notetypeFilter,
+      quickFilter: params.quickFilter,
+      onlyNoteIds: params.onlyNoteIds,
+      currentDrafts: params.currentDrafts,
       page: params.page,
       pageSize: params.pageSize,
     }));
@@ -157,6 +171,17 @@ export class ApkgWorkerClient {
       noteId,
     }));
     return res.note;
+  }
+
+  async getMedia(fileName: string): Promise<MediaFileResult | null> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "media-file" }>
+    >((requestId) => ({
+      type: "get-media",
+      requestId,
+      fileName,
+    }));
+    return res.file;
   }
 
   async validateBatch(edits: BatchNoteEdit[]): Promise<BatchValidationResult> {
@@ -183,6 +208,47 @@ export class ApkgWorkerClient {
       })
     );
     return res.result;
+  }
+
+  async exportTable(options: TableExportOptions): Promise<TableExportResult> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "table-exported" }>
+    >((requestId) => ({
+      type: "export-table",
+      requestId,
+      options,
+    }));
+    return res.result;
+  }
+
+  async previewBulkReplace(
+    params: BulkReplaceRequest
+  ): Promise<BulkReplacePreviewResult> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "bulk-replace-preview" }>
+    >((requestId) => ({
+      type: "preview-bulk-replace",
+      requestId,
+      params,
+    }));
+    return res.result;
+  }
+
+  async diffDecks(
+    fileA: File,
+    fileB: File,
+    matchMode: DeckDiffMatchMode
+  ): Promise<DeckDiffReport> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "decks-diffed" }>
+    >((requestId) => ({
+      type: "diff-decks",
+      requestId,
+      fileA,
+      fileB,
+      matchMode,
+    }));
+    return res.report;
   }
 
   terminate(): void {
