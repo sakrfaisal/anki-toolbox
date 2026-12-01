@@ -2,7 +2,8 @@ import fs from "node:fs";
 import { resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 
-const DEFAULT_SITE_ORIGIN = "https://anki-toolbox.workers.dev";
+const DEFAULT_SITE_ORIGIN = "https://app.ankitoolbox.workers.dev";
+const DEFAULT_CF_WEB_ANALYTICS_TOKEN = "dc866226379c455d8750c4b8451ea140";
 
 function normalizeOrigin(raw: string | undefined): string {
   const candidate = (raw ?? DEFAULT_SITE_ORIGIN).trim().replace(/\/+$/, "");
@@ -75,6 +76,13 @@ function extractFaqEntities(html: string): {
 
 function seoStaticAssetsPlugin(): Plugin {
   const origin = normalizeOrigin(process.env.SITE_ORIGIN || process.env.VITE_SITE_URL);
+  const rawAnalyticsToken = process.env.CF_WEB_ANALYTICS_TOKEN;
+  const cfAnalyticsToken =
+    rawAnalyticsToken === undefined
+      ? DEFAULT_CF_WEB_ANALYTICS_TOKEN
+      : rawAnalyticsToken.trim().toLowerCase() === "off"
+        ? ""
+        : rawAnalyticsToken.trim();
   let outDir = "dist";
 
   return {
@@ -210,6 +218,15 @@ function seoStaticAssetsPlugin(): Plugin {
             })(),
             injectTo: "head" as const,
           },
+          ...(cfAnalyticsToken
+            ? [
+                {
+                  tag: "script",
+                  children: `(()=>{if(location.hostname==="localhost"||location.hostname==="127.0.0.1")return;const s=document.createElement("script");s.type="module";s.src="https://static.cloudflareinsights.com/beacon.min.js";s.setAttribute("data-cf-beacon",${JSON.stringify(JSON.stringify({ token: cfAnalyticsToken }))});document.body.appendChild(s);})();`,
+                  injectTo: "body" as const,
+                },
+              ]
+            : []),
         ];
 
         return { html, tags };

@@ -7,7 +7,7 @@ const root = path.resolve(import.meta.dirname, "..");
 const distDir = path.join(root, "dist");
 const PORT = 4181;
 const PREVIEW_URL = `http://127.0.0.1:${PORT}`;
-const DEFAULT_ORIGIN = "https://anki-toolbox.workers.dev";
+const DEFAULT_ORIGIN = "https://app.ankitoolbox.workers.dev";
 
 function normalizeOrigin(raw) {
   return (raw || DEFAULT_ORIGIN).trim().replace(/\/+$/, "");
