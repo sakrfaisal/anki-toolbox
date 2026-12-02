@@ -136,16 +136,31 @@ export function setSelectedFileIndicator(
   }
 }
 
+/**
+ * Wraps `bytes` in a `Blob` without copying when `bytes` owns the entire `ArrayBuffer`.
+ */
+export function bytesToBlob(
+  bytes: Uint8Array,
+  mimeType = "application/octet-stream"
+): Blob {
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return new Blob([bytes.buffer], { type: mimeType });
+  }
+  const safeBytes = new Uint8Array(bytes.byteLength);
+  safeBytes.set(bytes);
+  return new Blob([safeBytes.buffer], { type: mimeType });
+}
+
 export function triggerFileDownload(
   bytes: Uint8Array,
   fileName: string,
   mimeType = "application/octet-stream"
 ): void {
-  const safeBytes = new Uint8Array(bytes.byteLength);
-  safeBytes.set(bytes);
-  const blob = new Blob([safeBytes.buffer], {
-    type: mimeType,
-  });
+  const blob = bytesToBlob(bytes, mimeType);
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -157,6 +172,27 @@ export function triggerFileDownload(
     anchor.remove();
     URL.revokeObjectURL(url);
   }, 1500);
+}
+
+/**
+ * Updates or hides a progress bar element paired with a status banner.
+ */
+export function updateProgressBar(
+  barEl: HTMLElement | null,
+  percent: number | null
+): void {
+  if (!barEl) return;
+  if (percent === null) {
+    barEl.hidden = true;
+    return;
+  }
+  barEl.hidden = false;
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  barEl.setAttribute("aria-valuenow", String(clamped));
+  const fill = barEl.querySelector<HTMLElement>(".progress-track-fill");
+  if (fill) {
+    fill.style.width = `${clamped}%`;
+  }
 }
 
 export function triggerApkgDownload(bytes: Uint8Array, fileName: string): void {

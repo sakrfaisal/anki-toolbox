@@ -321,6 +321,87 @@ def verify_poc_entries(manifest: dict, work_dir: Path) -> None:
         assert s1["media"] == s2["media"]
 
 
+def verify_phase3_entries(manifest: dict, work_dir: Path) -> None:
+    phase3 = manifest.get("phase3", {})
+    opts = ImportAnkiPackageOptions(with_scheduling=True, with_deck_configs=True)
+
+    for entry in phase3.get("tagEdits", []):
+        fixture_name = entry["fixtureName"]
+        fmt = entry["format"]
+        orig_apkg = Path(entry["origPath"])
+        edited_apkg = Path(entry["editedPath"])
+        edited_nid = entry["editedNoteId"]
+        added_tag = entry["addedTag"]
+
+        case_dir = work_dir / f"phase3-tags-{orig_apkg.stem}"
+        (case_dir / "orig").mkdir(parents=True, exist_ok=True)
+        (case_dir / "edit").mkdir(parents=True, exist_ok=True)
+        orig_raw = read_apkg_raw(orig_apkg, fmt, case_dir / "orig")
+        edit_raw = read_apkg_raw(edited_apkg, fmt, case_dir / "edit")
+
+        assert orig_raw["media"] == edit_raw["media"], f"{fixture_name}: tag edit altered media"
+        assert orig_raw["schema"] == edit_raw["schema"], f"{fixture_name}: tag edit altered schema"
+        for tbl in orig_raw["tables"]:
+            if tbl != "notes":
+                assert orig_raw["tables"][tbl] == edit_raw["tables"][tbl], (
+                    f"{fixture_name}: tag edit altered {tbl}"
+                )
+        orig_notes = {row[0]: row for row in orig_raw["tables"]["notes"]}
+        edit_notes = {row[0]: row for row in edit_raw["tables"]["notes"]}
+        changed_ids = {nid for nid in orig_notes if orig_notes[nid] != edit_notes[nid]}
+        assert changed_ids == {edited_nid}, f"{fixture_name}: tag edit changed {changed_ids}"
+        assert added_tag in str(edit_notes[edited_nid][5]).split(), (
+            f"{fixture_name}: added tag {added_tag} missing in SQLite notes.tags"
+        )
+
+        p1 = case_dir / "p1"
+        p2 = case_dir / "p2"
+        p1.mkdir()
+        p2.mkdir()
+        with (
+            closing(Collection(str(p1 / "collection.anki2"))) as c1,
+            closing(Collection(str(p2 / "collection.anki2"))) as c2,
+        ):
+            c1.import_anki_package(ImportAnkiPackageRequest(package_path=str(orig_apkg), options=opts))
+            c2.import_anki_package(ImportAnkiPackageRequest(package_path=str(edited_apkg), options=opts))
+            s1 = snapshot_anki_profile(c1)
+            s2 = snapshot_anki_profile(c2)
+            assert s1["cards"] == s2["cards"], f"{fixture_name}: tag edit changed cards"
+            assert s1["revlog"] == s2["revlog"], f"{fixture_name}: tag edit changed revlog"
+            assert s1["media"] == s2["media"], f"{fixture_name}: tag edit changed media"
+            assert added_tag in s2["notes"][edited_nid]["tags"].split(), (
+                f"{fixture_name}: tag {added_tag} missing after Anki import"
+            )
+
+    for entry in phase3.get("prunedMedia", []):
+        fixture_name = entry["fixtureName"]
+        fmt = entry["format"]
+        bloated_apkg = Path(entry["bloatedPath"])
+        pruned_apkg = Path(entry["prunedPath"])
+        removed = entry["removedName"]
+
+        case_dir = work_dir / f"phase3-prune-{pruned_apkg.stem}"
+        (case_dir / "bloated").mkdir(parents=True, exist_ok=True)
+        (case_dir / "pruned").mkdir(parents=True, exist_ok=True)
+        bloated_raw = read_apkg_raw(bloated_apkg, fmt, case_dir / "bloated")
+        pruned_raw = read_apkg_raw(pruned_apkg, fmt, case_dir / "pruned")
+
+        assert bloated_raw["tables"] == pruned_raw["tables"], f"{fixture_name}: prune altered tables"
+        assert bloated_raw["schema"] == pruned_raw["schema"], f"{fixture_name}: prune altered schema"
+        assert removed in bloated_raw["media"], f"{fixture_name}: bloated missing {removed}"
+        assert removed not in pruned_raw["media"], f"{fixture_name}: pruned still contains {removed}"
+        expected_media = {k: v for k, v in bloated_raw["media"].items() if k != removed}
+        assert pruned_raw["media"] == expected_media, f"{fixture_name}: surviving media digests diverged"
+
+        p1 = case_dir / "p1"
+        p1.mkdir()
+        with closing(Collection(str(p1 / "collection.anki2"))) as col:
+            col.import_anki_package(ImportAnkiPackageRequest(package_path=str(pruned_apkg), options=opts))
+            snap = snapshot_anki_profile(col)
+            assert removed not in snap["media"], f"{fixture_name}: Anki imported pruned file {removed}"
+            assert snap["media"] == expected_media, f"{fixture_name}: imported media mismatch"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gate-dir", type=Path, default=None)
@@ -335,6 +416,7 @@ def main() -> None:
             verify_poc_entries(manifest, tmp_path)
             for entry in manifest["m1Formats"]:
                 verify_m1_format_entry(entry, tmp_path)
+            verify_phase3_entries(manifest, tmp_path)
     else:
         with tempfile.TemporaryDirectory(prefix="anki-standalone-") as gate_tmp:
             gate_path = Path(gate_tmp)
@@ -354,6 +436,7 @@ def main() -> None:
                 verify_poc_entries(manifest, tmp_path)
                 for entry in manifest["m1Formats"]:
                     verify_m1_format_entry(entry, tmp_path)
+                verify_phase3_entries(manifest, tmp_path)
 
     print("ALL CONTRACT & 3-PROFILE ANKI 26.9.4 IMPORT CHECKS PASSED")
 

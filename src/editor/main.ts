@@ -1,8 +1,11 @@
 import { stripHtmlPreservingMediaFilenames } from "../engine/anki-text.ts";
+import { validateAndNormalizeTags } from "../engine/apkg-engine.ts";
 import { PACKAGE_LIMITS } from "../engine/limits.ts";
 import type {
   BatchNoteEdit,
+  BatchTagEdit,
   BulkReplacePreviewResult,
+  BulkTagPreviewResult,
   FieldEditError,
   NoteDetail,
   NoteDiffSummary,
@@ -10,16 +13,20 @@ import type {
   NoteSoundRef,
   PackageInspection,
   SearchQuickFilter,
+  SearchSortBy,
+  TagDiffSummary,
 } from "../engine/types.ts";
 import { renderNotePreview } from "../ui/card-preview.ts";
 import {
   consumeHandoffFromLocation,
   loadSampleDeckFile,
   savePendingDeckHandoff,
+  savePendingDeckPairHandoff,
 } from "../ui/deck-handoff.ts";
 import { renderDiffNodes } from "../ui/diff.ts";
 import {
   bindDropTarget,
+  bytesToBlob,
   formatBytes,
   formatCount,
   formatEligibilityLabel,
@@ -30,7 +37,15 @@ import {
   setupResponsiveNav,
   setupWindowDropTarget,
   triggerApkgDownload,
+  updateProgressBar,
 } from "../ui/dom.ts";
+import {
+  clearDeckDrafts,
+  computeDeckFingerprint,
+  loadDeckDrafts,
+  saveDeckDrafts,
+  type SavedDraftRecord,
+} from "../ui/draft-store.ts";
 import {
   describeLockedField,
   renderPackageErrorCard,
@@ -38,11 +53,18 @@ import {
   renderReadonlyNoteGuidance,
 } from "../ui/guidance.ts";
 import { setupThemeToggle } from "../ui/theme.ts";
+import { showToast } from "../ui/toast.ts";
 import { ApkgWorkerClient, WorkerClientError } from "../ui/worker-client.ts";
 
 const PAGE_SIZE = 50;
+const MAX_HISTORY_SNAPSHOTS = 30;
 
 type EditorQuickFilter = SearchQuickFilter | "edited" | "errors";
+
+interface DraftSnapshot {
+  drafts: Map<number, Map<number, string>>;
+  tagDrafts: Map<number, string[]>;
+}
 
 const header = document.getElementById("site-header");
 const themeToggleBtn = document.getElementById("theme-toggle") as HTMLButtonElement | null;
@@ -53,6 +75,11 @@ const filePickerCta = document.getElementById("file-picker-cta") as HTMLSpanElem
 const trySampleBtn = document.getElementById("try-sample-btn") as HTMLButtonElement;
 const clearDeckBtn = document.getElementById("clear-deck-btn") as HTMLButtonElement;
 const statusBanner = document.getElementById("status-banner") as HTMLParagraphElement;
+const progressBar = document.getElementById("progress-bar") as HTMLElement | null;
+const draftRecoveryBanner = document.getElementById("draft-recovery-banner") as HTMLDivElement | null;
+const draftRecoveryText = document.getElementById("draft-recovery-text") as HTMLSpanElement | null;
+const restoreDraftsBtn = document.getElementById("restore-drafts-btn") as HTMLButtonElement | null;
+const discardSavedDraftsBtn = document.getElementById("discard-saved-drafts-btn") as HTMLButtonElement | null;
 const errorCard = document.getElementById("error-card") as HTMLElement;
 const formAnnouncer = document.getElementById("form-error-announcer") as HTMLDivElement;
 
@@ -65,12 +92,19 @@ const deckErrorsPill = document.getElementById("deck-errors-pill") as HTMLSpanEl
 const deckFileMeta = document.getElementById("deck-file-meta") as HTMLSpanElement;
 const editorTechDetails = document.getElementById("editor-tech-details") as HTMLDetailsElement | null;
 
+const openInspectorCrossBtn = document.getElementById("editor-open-inspector-btn") as HTMLButtonElement | null;
+const openExporterCrossBtn = document.getElementById("editor-open-exporter-btn") as HTMLButtonElement | null;
+const compareDiffCrossBtn = document.getElementById("editor-compare-diff-btn") as HTMLButtonElement | null;
+const openShortcutsBtn = document.getElementById("open-shortcuts-btn") as HTMLButtonElement | null;
+
 const searchForm = document.getElementById("search-form") as HTMLFormElement;
 const searchInput = document.getElementById("search-input") as HTMLInputElement;
 const deckFilter = document.getElementById("deck-filter") as HTMLSelectElement;
 const notetypeFilter = document.getElementById("notetype-filter") as HTMLSelectElement;
+const sortSelect = document.getElementById("sort-select") as HTMLSelectElement | null;
 const resetFiltersBtn = document.getElementById("reset-filters-btn") as HTMLButtonElement;
 const openBulkReplaceBtn = document.getElementById("open-bulk-replace-btn") as HTMLButtonElement;
+const openBulkTagsBtn = document.getElementById("open-bulk-tags-btn") as HTMLButtonElement | null;
 const filterChips = document.getElementById("filter-chips") as HTMLDivElement | null;
 
 const searchResultsSummary = document.getElementById("search-results-summary") as HTMLSpanElement;
@@ -83,6 +117,8 @@ const nextPageBtn = document.getElementById("next-page-btn") as HTMLButtonElemen
 
 const activeNoteHeading = document.getElementById("active-note-heading") as HTMLHeadingElement;
 const activeNoteSubtitle = document.getElementById("active-note-subtitle") as HTMLParagraphElement;
+const prevNoteBtn = document.getElementById("prev-note-btn") as HTMLButtonElement | null;
+const nextNoteBtn = document.getElementById("next-note-btn") as HTMLButtonElement | null;
 const modeEditBtn = document.getElementById("mode-edit-btn") as HTMLButtonElement;
 const modePreviewBtn = document.getElementById("mode-preview-btn") as HTMLButtonElement;
 const mobileBackToListBtn = document.getElementById("mobile-back-to-list-btn") as HTMLButtonElement | null;
@@ -90,6 +126,10 @@ const undoNoteBtn = document.getElementById("undo-note-btn") as HTMLButtonElemen
 const noNoteSelected = document.getElementById("no-note-selected") as HTMLParagraphElement;
 const noteDetailContainer = document.getElementById("note-detail-container") as HTMLDivElement;
 const activeNoteBadges = document.getElementById("active-note-badges") as HTMLDivElement;
+const noteTagsList = document.getElementById("note-tags-list") as HTMLDivElement | null;
+const noteTagInput = document.getElementById("note-tag-input") as HTMLInputElement | null;
+const noteTagAddBtn = document.getElementById("note-tag-add-btn") as HTMLButtonElement | null;
+const deckTagsDatalist = document.getElementById("deck-tags-datalist") as HTMLDataListElement | null;
 const readonlyReasonBox = document.getElementById("readonly-reason-box") as HTMLDivElement;
 const noteFieldsContainer = document.getElementById("note-fields-container") as HTMLDivElement;
 const notePreviewContainer = document.getElementById("note-preview-container") as HTMLDivElement;
@@ -103,6 +143,7 @@ const batchStatusTitle = document.getElementById("batch-status-title") as HTMLEl
 const batchStatusDetail = document.getElementById("batch-status-detail") as HTMLSpanElement;
 const exportNoopBtn = document.getElementById("export-noop-btn") as HTMLButtonElement;
 const undoBulkBtn = document.getElementById("undo-bulk-btn") as HTMLButtonElement;
+const redoBtn = document.getElementById("redo-btn") as HTMLButtonElement | null;
 const reviewDiffsBtn = document.getElementById("review-diffs-btn") as HTMLButtonElement;
 const exportBatchBtn = document.getElementById("export-batch-btn") as HTMLButtonElement;
 
@@ -134,6 +175,23 @@ const bulkReplaceSummary = document.getElementById("bulk-replace-summary") as HT
 const bulkReplaceError = document.getElementById("bulk-replace-error") as HTMLParagraphElement;
 const bulkReplaceSamples = document.getElementById("bulk-replace-samples") as HTMLDivElement;
 
+const bulkTagsDialog = document.getElementById("bulk-tags-dialog") as HTMLDialogElement | null;
+const bulkTagsClose = document.getElementById("bulk-tags-close") as HTMLButtonElement | null;
+const bulkTagsCancel = document.getElementById("bulk-tags-cancel") as HTMLButtonElement | null;
+const bulkTagActionSelect = document.getElementById("bulk-tag-action") as HTMLSelectElement | null;
+const bulkTagScopeSelect = document.getElementById("bulk-tag-scope") as HTMLSelectElement | null;
+const bulkTagInput = document.getElementById("bulk-tag-input") as HTMLInputElement | null;
+const bulkTagNewWrap = document.getElementById("bulk-tag-new-wrap") as HTMLDivElement | null;
+const bulkTagNewInput = document.getElementById("bulk-tag-new-input") as HTMLInputElement | null;
+const bulkTagsPreviewBtn = document.getElementById("bulk-tags-preview-btn") as HTMLButtonElement | null;
+const bulkTagsApplyBtn = document.getElementById("bulk-tags-apply-btn") as HTMLButtonElement | null;
+const bulkTagsSummary = document.getElementById("bulk-tags-summary") as HTMLParagraphElement | null;
+const bulkTagsError = document.getElementById("bulk-tags-error") as HTMLParagraphElement | null;
+const bulkTagsSamples = document.getElementById("bulk-tags-samples") as HTMLDivElement | null;
+
+const shortcutsDialog = document.getElementById("shortcuts-dialog") as HTMLDialogElement | null;
+const shortcutsClose = document.getElementById("shortcuts-close") as HTMLButtonElement | null;
+
 setupResponsiveNav(header);
 setupThemeToggle(themeToggleBtn);
 setupDialogLightDismiss();
@@ -147,16 +205,18 @@ interface EditorState {
   deckFilter: string;
   notetypeFilter: string;
   quickFilter: EditorQuickFilter;
+  sortBy: SearchSortBy;
   viewMode: "edit" | "preview";
   page: number;
   totalMatches: number;
   items: NoteListItem[];
   activeNoteId: number | null;
   activeNote: NoteDetail | null;
-  // Tab-memory drafts keyed by noteId -> fieldIndex -> edited value
   drafts: Map<number, Map<number, string>>;
+  tagDrafts: Map<number, string[]>;
   fieldErrors: FieldEditError[];
   diffs: NoteDiffSummary[];
+  tagDiffs: TagDiffSummary[];
   busy: boolean;
   validating: boolean;
 }
@@ -167,6 +227,7 @@ const state: EditorState = {
   deckFilter: "",
   notetypeFilter: "",
   quickFilter: "all",
+  sortBy: "default",
   viewMode: "edit",
   page: 0,
   totalMatches: 0,
@@ -174,23 +235,32 @@ const state: EditorState = {
   activeNoteId: null,
   activeNote: null,
   drafts: new Map(),
+  tagDrafts: new Map(),
   fieldErrors: [],
   diffs: [],
+  tagDiffs: [],
   busy: false,
   validating: false,
 };
 
 let validateTimer: ReturnType<typeof setTimeout> | null = null;
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let announceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingReplaceAction: (() => void) | null = null;
 let currentFile: File | null = null;
+let currentFingerprint: string | null = null;
+let pendingSavedRecord: SavedDraftRecord | null = null;
 let searchSeq = 0;
 let noteSeq = 0;
 let validateSeq = 0;
 let bulkSeq = 0;
+let bulkTagSeq = 0;
+let openSeq = 0;
 let pendingBulkPreview: BulkReplacePreviewResult | null = null;
-let bulkUndoStack: Map<number, Map<number, string>>[] = [];
+let pendingBulkTagPreview: BulkTagPreviewResult | null = null;
+let undoStack: DraftSnapshot[] = [];
+let redoStack: DraftSnapshot[] = [];
 
 function cloneDrafts(
   drafts: ReadonlyMap<number, ReadonlyMap<number, string>>
@@ -202,6 +272,40 @@ function cloneDrafts(
     }
   }
   return copy;
+}
+
+function cloneTagDrafts(
+  tagDrafts: ReadonlyMap<number, readonly string[]>
+): Map<number, string[]> {
+  const copy = new Map<number, string[]>();
+  for (const [noteId, tags] of tagDrafts) {
+    copy.set(noteId, [...tags]);
+  }
+  return copy;
+}
+
+function captureSnapshot(): DraftSnapshot {
+  return {
+    drafts: cloneDrafts(state.drafts),
+    tagDrafts: cloneTagDrafts(state.tagDrafts),
+  };
+}
+
+function pushUndoSnapshot(): void {
+  undoStack.push(captureSnapshot());
+  if (undoStack.length > MAX_HISTORY_SNAPSHOTS) {
+    undoStack.shift();
+  }
+  redoStack = [];
+}
+
+function applySnapshot(snap: DraftSnapshot): void {
+  state.drafts = cloneDrafts(snap.drafts);
+  state.tagDrafts = cloneTagDrafts(snap.tagDrafts);
+  scheduleAutoSave();
+  renderActiveNote();
+  void runSearch(state.page);
+  void runBatchValidation(false);
 }
 
 const activeAudioUrls = new Map<string, string>();
@@ -323,18 +427,15 @@ function createSingleAudioChip(fileName: string): HTMLElement {
           loading = true;
           btn.disabled = true;
           timeSpan.textContent = "Loading…";
-          let url = activeAudioUrls.get(fileName);
+          let url = activeAudioUrls.get(`audio:${fileName}`);
           if (!url) {
             const media = await client.getMedia(fileName);
             if (!media) {
               timeSpan.textContent = "Unavailable";
               return;
             }
-            const copy = new Uint8Array(media.bytes.byteLength);
-            copy.set(media.bytes);
-            const blob = new Blob([copy.buffer], { type: media.mimeType });
-            url = URL.createObjectURL(blob);
-            activeAudioUrls.set(fileName, url);
+            url = URL.createObjectURL(bytesToBlob(media.bytes, media.mimeType));
+            activeAudioUrls.set(`audio:${fileName}`, url);
           }
 
           audioEl = new Audio(url);
@@ -413,6 +514,48 @@ function renderFieldAudioPlayers(soundRefs: readonly NoteSoundRef[]): HTMLElemen
   return list;
 }
 
+function renderFieldImageThumbs(imageRefs: readonly NoteSoundRef[]): HTMLElement | null {
+  if (imageRefs.length === 0) return null;
+
+  const list = document.createElement("div");
+  list.className = "field-image-list";
+
+  for (const ref of imageRefs) {
+    const chip = document.createElement("div");
+    chip.className = ref.available ? "image-thumb-chip" : "image-thumb-chip is-missing";
+
+    if (!ref.available) {
+      const label = document.createElement("span");
+      label.textContent = `Missing image: ${ref.fileName}`;
+      chip.append(label);
+      list.append(chip);
+      continue;
+    }
+
+    const img = document.createElement("img");
+    img.className = "image-thumb-preview";
+    img.alt = ref.fileName;
+    const cachedUrl = activeAudioUrls.get(`img:${ref.fileName}`);
+    if (cachedUrl) {
+      img.src = cachedUrl;
+    } else {
+      void client.getMedia(ref.fileName).then((media) => {
+        if (!media || !img.isConnected) return;
+        const url = URL.createObjectURL(bytesToBlob(media.bytes, media.mimeType));
+        activeAudioUrls.set(`img:${ref.fileName}`, url);
+        img.src = url;
+      });
+    }
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "image-thumb-name";
+    nameSpan.textContent = ref.fileName;
+    chip.append(img, nameSpan);
+    list.append(chip);
+  }
+
+  return list;
+}
+
 function setStatus(message: string, tone: "info" | "error" = "info"): void {
   statusBanner.textContent = message;
   statusBanner.dataset.tone = tone;
@@ -430,7 +573,7 @@ function hasUnsavedDrafts(): boolean {
   for (const fieldMap of state.drafts.values()) {
     if (fieldMap.size > 0) return true;
   }
-  return false;
+  return state.tagDrafts.size > 0;
 }
 
 function buildBatchEdits(): BatchNoteEdit[] {
@@ -443,8 +586,39 @@ function buildBatchEdits(): BatchNoteEdit[] {
   return edits;
 }
 
+function buildBatchTagEdits(): BatchTagEdit[] {
+  const edits: BatchTagEdit[] = [];
+  for (const [noteId, tags] of state.tagDrafts) {
+    edits.push({ noteId, tags: [...tags] });
+  }
+  return edits;
+}
+
+function scheduleAutoSave(): void {
+  if (!currentFingerprint) return;
+  const fp = currentFingerprint;
+  const fileName = currentFile?.name ?? state.inspection?.fileName ?? "deck.apkg";
+  const fileSizeBytes = currentFile?.size ?? state.inspection?.fileSizeBytes ?? 0;
+
+  if (autoSaveTimer) clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = null;
+    void saveDeckDrafts(
+      fp,
+      fileName,
+      fileSizeBytes,
+      buildBatchEdits(),
+      buildBatchTagEdits()
+    );
+  }, 800);
+}
+
 function getDraftValue(noteId: number, fieldIndex: number, fallback: string): string {
   return state.drafts.get(noteId)?.get(fieldIndex) ?? fallback;
+}
+
+function getEffectiveNoteTags(note: NoteDetail): string[] {
+  return state.tagDrafts.get(note.noteId) ?? note.tags;
 }
 
 function getFieldError(noteId: number, fieldIndex: number): string | null {
@@ -460,18 +634,47 @@ function noteHasError(noteId: number): boolean {
 
 function noteHasDraft(noteId: number): boolean {
   const map = state.drafts.get(noteId);
-  return Boolean(map && map.size > 0);
+  return Boolean((map && map.size > 0) || state.tagDrafts.has(noteId));
+}
+
+function getEditedNoteIds(): Set<number> {
+  const ids = new Set<number>();
+  for (const [id, map] of state.drafts) {
+    if (map.size > 0) ids.add(id);
+  }
+  for (const id of state.tagDrafts.keys()) {
+    ids.add(id);
+  }
+  return ids;
+}
+
+function updateNoteNavButtons(): void {
+  if (!prevNoteBtn || !nextNoteBtn) return;
+  if (!state.activeNoteId || state.items.length === 0) {
+    prevNoteBtn.disabled = true;
+    nextNoteBtn.disabled = true;
+    return;
+  }
+  const idx = state.items.findIndex((i) => i.noteId === state.activeNoteId);
+  prevNoteBtn.disabled = state.busy || idx <= 0;
+  nextNoteBtn.disabled = state.busy || idx === -1 || idx >= state.items.length - 1;
 }
 
 function updateBatchControls(): void {
-  const editedNotesCount = Array.from(state.drafts.values()).filter((m) => m.size > 0).length;
+  const editedIds = getEditedNoteIds();
+  const editedNotesCount = editedIds.size;
   const changedFieldsCount = state.diffs.filter((d) => d.changed).length;
+  const changedTagNotesCount = state.tagDiffs.filter((d) => d.changed).length;
   const errorCount = state.fieldErrors.length;
   const hasDeck = Boolean(state.inspection);
 
   trySampleBtn.disabled = state.busy;
   clearDeckBtn.hidden = !hasDeck;
   clearDeckBtn.disabled = !hasDeck || state.busy;
+
+  if (openInspectorCrossBtn) openInspectorCrossBtn.disabled = !hasDeck || state.busy;
+  if (openExporterCrossBtn) openExporterCrossBtn.disabled = !hasDeck || state.busy;
+  if (compareDiffCrossBtn) compareDiffCrossBtn.disabled = !hasDeck || state.busy || errorCount > 0;
 
   if (editedNotesCount > 0) {
     deckDraftsPill.hidden = false;
@@ -494,13 +697,13 @@ function updateBatchControls(): void {
     batchStatusDetail.textContent = state.fieldErrors[0]?.message ?? "Fix all field errors before exporting.";
   } else if (state.validating && editedNotesCount > 0) {
     const totalDraftFields = Array.from(state.drafts.values()).reduce((acc, m) => acc + m.size, 0);
-    batchStatusTitle.textContent = `Validating ${formatCount(editedNotesCount, "note")} (${formatCount(totalDraftFields, "field")})…`;
-    batchStatusDetail.textContent = "Checking Cloze and Basic field constraints in worker memory.";
+    batchStatusTitle.textContent = `Validating ${formatCount(editedNotesCount, "note")} (${formatCount(totalDraftFields + changedTagNotesCount, "change")})…`;
+    batchStatusDetail.textContent = "Checking Cloze, Basic, and tag constraints in worker memory.";
   } else if (editedNotesCount > 0) {
-    const displayFields = Math.max(changedFieldsCount, editedNotesCount);
-    batchStatusTitle.textContent = `${formatCount(editedNotesCount, "note")} (${formatCount(displayFields, "field")}) ready to export`;
+    const displayChanges = Math.max(changedFieldsCount + changedTagNotesCount, editedNotesCount);
+    batchStatusTitle.textContent = `${formatCount(editedNotesCount, "note")} (${formatCount(displayChanges, "change")}) ready to export`;
     batchStatusDetail.textContent =
-      "Drafts live in this tab only until downloaded. Your original file on disk stays untouched.";
+      "Drafts auto-save locally in this browser until exported or discarded. Your original file on disk stays untouched.";
   } else {
     batchStatusTitle.textContent = "No unsaved edits";
     batchStatusDetail.textContent = "Downloading now returns an exact byte-for-byte copy of your original deck.";
@@ -510,8 +713,12 @@ function updateBatchControls(): void {
   exportBatchBtn.disabled = exportBlocked;
   diffDialogExport.disabled = exportBlocked;
   exportNoopBtn.disabled = !hasDeck || state.busy;
-  undoBulkBtn.hidden = bulkUndoStack.length === 0;
-  undoBulkBtn.disabled = bulkUndoStack.length === 0 || state.busy;
+  undoBulkBtn.hidden = undoStack.length === 0;
+  undoBulkBtn.disabled = undoStack.length === 0 || state.busy;
+  if (redoBtn) {
+    redoBtn.hidden = redoStack.length === 0;
+    redoBtn.disabled = redoStack.length === 0 || state.busy;
+  }
   reviewDiffsBtn.disabled = !hasDeck || state.busy || editedNotesCount === 0;
   reviewDiffsBtn.textContent = `Review diffs (${editedNotesCount})`;
   exportBatchBtn.textContent =
@@ -531,8 +738,10 @@ function updateBatchControls(): void {
   }
 
   openBulkReplaceBtn.disabled = !hasDeck || state.busy;
+  if (openBulkTagsBtn) openBulkTagsBtn.disabled = !hasDeck || state.busy;
   modeEditBtn.disabled = !state.activeNote;
   modePreviewBtn.disabled = !state.activeNote;
+  updateNoteNavButtons();
   syncFilterChipsUi(editedNotesCount, new Set(state.fieldErrors.map((e) => e.noteId)).size);
 }
 
@@ -579,6 +788,92 @@ function renderFilterOptions(inspection: PackageInspection): void {
     notetypeFilter.append(opt);
   }
   notetypeFilter.value = state.notetypeFilter;
+
+  if (deckTagsDatalist) {
+    deckTagsDatalist.replaceChildren();
+    for (const tagItem of inspection.allTags.slice(0, 200)) {
+      const opt = document.createElement("option");
+      opt.value = tagItem.name;
+      deckTagsDatalist.append(opt);
+    }
+  }
+}
+
+function populateNoteListButton(btn: HTMLButtonElement, item: NoteListItem): void {
+  if (state.activeNoteId === item.noteId) {
+    btn.setAttribute("aria-current", "true");
+  } else {
+    btn.removeAttribute("aria-current");
+  }
+
+  if (noteHasError(item.noteId)) {
+    btn.dataset.hasError = "true";
+  } else {
+    delete btn.dataset.hasError;
+  }
+
+  const frontSpan = btn.querySelector<HTMLSpanElement>(".note-list-front");
+  if (frontSpan) {
+    frontSpan.textContent = item.previewFront || `(Note ${item.noteId})`;
+  }
+
+  const pillsWrap = btn.querySelector<HTMLSpanElement>(".meta-badges");
+  if (pillsWrap) {
+    pillsWrap.replaceChildren();
+    if (noteHasError(item.noteId)) {
+      const errPill = document.createElement("span");
+      errPill.className = "pill pill-error";
+      errPill.textContent = "Error";
+      pillsWrap.append(errPill);
+    } else if (noteHasDraft(item.noteId)) {
+      const edPill = document.createElement("span");
+      edPill.className = "pill pill-edited";
+      edPill.textContent = "Edited";
+      pillsWrap.append(edPill);
+    }
+    if (item.eligibility === "readonly") {
+      const roPill = document.createElement("span");
+      roPill.className = "pill pill-readonly";
+      roPill.textContent = "Read-only";
+      pillsWrap.append(roPill);
+    }
+    if (item.hasReviewedCard) {
+      const revPill = document.createElement("span");
+      revPill.className = "pill pill-reviewed";
+      revPill.textContent = "Reviewed";
+      pillsWrap.append(revPill);
+    }
+  }
+
+  const sub = btn.querySelector<HTMLSpanElement>(".note-list-sub");
+  if (sub) {
+    sub.textContent = item.previewBackOrText || "—";
+  }
+
+  const meta = btn.querySelector<HTMLSpanElement>(".note-list-meta");
+  if (meta) {
+    const tags = state.tagDrafts.get(item.noteId) ?? item.tags;
+    const tagsPart = tags.length > 0 ? ` · #${tags.slice(0, 3).join(" #")}` : "";
+    meta.textContent = `${item.deckName} · ${item.notetypeName}${tagsPart}`;
+  }
+}
+
+function patchNoteListItems(): void {
+  const buttons = noteList.querySelectorAll<HTMLButtonElement>(".note-list-btn");
+  if (buttons.length !== state.items.length) {
+    renderNoteList();
+    return;
+  }
+  const byId = new Map(state.items.map((item) => [item.noteId, item]));
+  for (const btn of buttons) {
+    const id = Number(btn.dataset.noteId);
+    const item = byId.get(id);
+    if (!item) {
+      renderNoteList();
+      return;
+    }
+    populateNoteListButton(btn, item);
+  }
 }
 
 function renderNoteList(): void {
@@ -606,62 +901,29 @@ function renderNoteList(): void {
     btn.type = "button";
     btn.className = "note-list-btn";
     btn.dataset.noteId = String(item.noteId);
-    if (state.activeNoteId === item.noteId) {
-      btn.setAttribute("aria-current", "true");
-    }
-    if (noteHasError(item.noteId)) {
-      btn.dataset.hasError = "true";
-    }
 
     const top = document.createElement("div");
     top.className = "note-list-top";
 
     const frontSpan = document.createElement("span");
     frontSpan.className = "note-list-front";
-    frontSpan.textContent = item.previewFront || `(Note ${item.noteId})`;
+    frontSpan.dir = "auto";
     top.append(frontSpan);
 
     const pillsWrap = document.createElement("span");
     pillsWrap.className = "meta-badges";
-
-    if (noteHasError(item.noteId)) {
-      const errPill = document.createElement("span");
-      errPill.className = "pill pill-error";
-      errPill.textContent = "Error";
-      pillsWrap.append(errPill);
-    } else if (noteHasDraft(item.noteId)) {
-      const edPill = document.createElement("span");
-      edPill.className = "pill pill-edited";
-      edPill.textContent = "Edited";
-      pillsWrap.append(edPill);
-    }
-
-    if (item.eligibility === "readonly") {
-      const roPill = document.createElement("span");
-      roPill.className = "pill pill-readonly";
-      roPill.textContent = "Read-only";
-      pillsWrap.append(roPill);
-    }
-
-    if (item.hasReviewedCard) {
-      const revPill = document.createElement("span");
-      revPill.className = "pill pill-reviewed";
-      revPill.textContent = "Reviewed";
-      pillsWrap.append(revPill);
-    }
-
     top.append(pillsWrap);
 
     const sub = document.createElement("span");
     sub.className = "note-list-sub";
-    sub.textContent = item.previewBackOrText || "—";
+    sub.dir = "auto";
 
     const meta = document.createElement("span");
     meta.className = "note-list-meta";
-    const tagsPart = item.tags.length > 0 ? ` · #${item.tags.slice(0, 3).join(" #")}` : "";
-    meta.textContent = `${item.deckName} · ${item.notetypeName}${tagsPart}`;
 
     btn.append(top, sub, meta);
+    populateNoteListButton(btn, item);
+
     btn.addEventListener("click", () => {
       void loadNote(item.noteId, true);
     });
@@ -696,6 +958,7 @@ function createDiffCard(diff: {
   beforeCap.textContent = "Before";
   const beforePre = document.createElement("pre");
   beforePre.className = "note-content is-monospace";
+  beforePre.dir = "auto";
   beforePre.append(beforeFrag);
   beforeCard.append(beforeCap, beforePre);
 
@@ -706,11 +969,51 @@ function createDiffCard(diff: {
   afterCap.textContent = "After";
   const afterPre = document.createElement("pre");
   afterPre.className = "note-content is-monospace";
+  afterPre.dir = "auto";
   afterPre.append(afterFrag);
   afterCard.append(afterCap, afterPre);
 
   grid.append(beforeCard, afterCard);
   item.append(head, grid);
+  return item;
+}
+
+function createTagDiffCard(tDiff: {
+  label: string;
+  beforeTags: readonly string[];
+  afterTags: readonly string[];
+  added: readonly string[];
+  removed: readonly string[];
+}): HTMLElement {
+  const item = document.createElement("div");
+  item.className = "diff-review-item";
+
+  const head = document.createElement("div");
+  head.className = "diff-review-head";
+  const title = document.createElement("strong");
+  title.textContent = tDiff.label;
+  head.append(title);
+
+  const badges = document.createElement("div");
+  badges.className = "meta-badges";
+  for (const t of tDiff.added) {
+    const s = document.createElement("span");
+    s.className = "pill tag-pill-added";
+    s.textContent = `+ #${t}`;
+    badges.append(s);
+  }
+  for (const t of tDiff.removed) {
+    const s = document.createElement("span");
+    s.className = "pill tag-pill-removed";
+    s.textContent = `- #${t}`;
+    badges.append(s);
+  }
+
+  const line = document.createElement("p");
+  line.className = "hint";
+  line.textContent = `${tDiff.beforeTags.join(" ") || "(none)"} → ${tDiff.afterTags.join(" ") || "(none)"}`;
+
+  item.append(head, badges, line);
   return item;
 }
 
@@ -722,26 +1025,44 @@ function renderActiveNoteDiffPreview(): void {
     return;
   }
 
+  let anyShown = false;
   const fieldMap = state.drafts.get(note.noteId);
-  if (!fieldMap || fieldMap.size === 0) {
-    noteDiffPreview.hidden = true;
-    return;
+  if (fieldMap && fieldMap.size > 0) {
+    for (const field of note.fields) {
+      if (!fieldMap.has(field.index)) continue;
+      const afterValue = fieldMap.get(field.index)!;
+      if (afterValue === field.value) continue;
+      anyShown = true;
+      noteDiffList.append(
+        createDiffCard({
+          label: field.name,
+          beforeValue: field.value,
+          afterValue,
+        })
+      );
+    }
   }
 
-  let anyShown = false;
-  for (const field of note.fields) {
-    if (!fieldMap.has(field.index)) continue;
-    const afterValue = fieldMap.get(field.index)!;
-    if (afterValue === field.value) continue;
-    anyShown = true;
-    noteDiffList.append(
-      createDiffCard({
-        label: field.name,
-        beforeValue: field.value,
-        afterValue,
-      })
-    );
+  const tagDraft = state.tagDrafts.get(note.noteId);
+  if (tagDraft) {
+    const beforeSet = new Set(note.tags);
+    const afterSet = new Set(tagDraft);
+    const added = tagDraft.filter((t) => !beforeSet.has(t));
+    const removed = note.tags.filter((t) => !afterSet.has(t));
+    if (added.length > 0 || removed.length > 0 || tagDraft.length !== note.tags.length) {
+      anyShown = true;
+      noteDiffList.append(
+        createTagDiffCard({
+          label: "Tags",
+          beforeTags: note.tags,
+          afterTags: tagDraft,
+          added,
+          removed,
+        })
+      );
+    }
   }
+
   noteDiffPreview.hidden = !anyShown;
 }
 
@@ -833,6 +1154,181 @@ function syncActiveItemPreviewInList(): void {
     note.eligibility === "cloze"
       ? stripped[1] || effectiveFields[0] || ""
       : stripped[1] || effectiveFields[1] || stripped[0] || "";
+  item.tags = [...getEffectiveNoteTags(note)];
+  patchNoteListItems();
+}
+
+function tagsArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((t, i) => t === b[i]);
+}
+
+function updateNoteTagsDraft(note: NoteDetail, nextTags: string[]): void {
+  pushUndoSnapshot();
+  if (tagsArraysEqual(nextTags, note.tags)) {
+    state.tagDrafts.delete(note.noteId);
+  } else {
+    state.tagDrafts.set(note.noteId, nextTags);
+  }
+  scheduleAutoSave();
+  renderActiveNoteTags(note);
+  syncActiveItemPreviewInList();
+  renderActiveNoteDiffPreview();
+  updateBatchControls();
+  void runBatchValidation(false);
+}
+
+function renderActiveNoteTags(note: NoteDetail): void {
+  if (!noteTagsList) return;
+  noteTagsList.replaceChildren();
+  const tags = getEffectiveNoteTags(note);
+  if (tags.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "hint";
+    empty.textContent = "No tags";
+    noteTagsList.append(empty);
+    return;
+  }
+
+  for (const tag of tags) {
+    const chip = document.createElement("span");
+    chip.className = "tag-chip";
+    const textSpan = document.createElement("span");
+    textSpan.textContent = `#${tag}`;
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "tag-chip-remove";
+    removeBtn.setAttribute("aria-label", `Remove tag ${tag}`);
+    removeBtn.textContent = "×";
+    removeBtn.addEventListener("click", () => {
+      const current = getEffectiveNoteTags(note);
+      updateNoteTagsDraft(
+        note,
+        current.filter((t) => t !== tag)
+      );
+    });
+    chip.append(textSpan, removeBtn);
+    noteTagsList.append(chip);
+  }
+}
+
+function addTagsFromInput(): void {
+  const note = state.activeNote;
+  if (!note || !noteTagInput) return;
+  const rawParts = noteTagInput.value
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (rawParts.length === 0) return;
+
+  const current = getEffectiveNoteTags(note);
+  const check = validateAndNormalizeTags([...current, ...rawParts]);
+  if (!check.valid) {
+    setStatus(check.error, "error");
+    showToast(check.error, { tone: "error" });
+    return;
+  }
+  noteTagInput.value = "";
+  updateNoteTagsDraft(note, check.tags);
+}
+
+function applyTextareaWrap(
+  textarea: HTMLTextAreaElement,
+  note: NoteDetail,
+  fieldIndex: number,
+  originalValue: string,
+  prefix: string,
+  suffix: string
+): void {
+  const start = textarea.selectionStart ?? textarea.value.length;
+  const end = textarea.selectionEnd ?? textarea.value.length;
+  const selected = textarea.value.slice(start, end);
+  const replacement = `${prefix}${selected}${suffix}`;
+  textarea.setRangeText(replacement, start, end, "select");
+  textarea.focus();
+  onFieldEdited(note, fieldIndex, originalValue, textarea.value);
+}
+
+function applyClozeHintHelper(
+  textarea: HTMLTextAreaElement,
+  note: NoteDetail,
+  fieldIndex: number,
+  originalValue: string
+): void {
+  const pos = textarea.selectionStart ?? 0;
+  const val = textarea.value;
+  // Find enclosing {{cN::...}} around cursor
+  const openIdx = val.lastIndexOf("{{c", pos);
+  if (openIdx === -1) {
+    showToast("Place cursor inside a {{c1::...}} deletion to add or edit a hint.", {
+      tone: "info",
+    });
+    return;
+  }
+  const colonIdx = val.indexOf("::", openIdx);
+  const closeIdx = val.indexOf("}}", openIdx);
+  if (colonIdx === -1 || closeIdx === -1 || closeIdx < pos) {
+    showToast("Place cursor inside a {{c1::...}} deletion to add or edit a hint.", {
+      tone: "info",
+    });
+    return;
+  }
+  const inner = val.slice(colonIdx + 2, closeIdx);
+  const hintSep = inner.indexOf("::");
+  if (hintSep !== -1) {
+    // Select existing hint text for quick editing
+    const absStart = colonIdx + 2 + hintSep + 2;
+    textarea.focus();
+    textarea.setSelectionRange(absStart, closeIdx);
+    return;
+  }
+  textarea.setRangeText("::hint", closeIdx, closeIdx, "select");
+  textarea.focus();
+  textarea.setSelectionRange(closeIdx + 2, closeIdx + 6);
+  onFieldEdited(note, fieldIndex, originalValue, textarea.value);
+}
+
+function createFieldToolbar(
+  textarea: HTMLTextAreaElement,
+  note: NoteDetail,
+  fieldIndex: number,
+  originalValue: string
+): HTMLElement {
+  const bar = document.createElement("div");
+  bar.className = "field-toolbar";
+  bar.setAttribute("role", "toolbar");
+  bar.setAttribute("aria-label", "Field formatting tools");
+
+  const makeBtn = (label: string, title: string, onClick: () => void) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "field-tool-btn";
+    b.textContent = label;
+    b.title = title;
+    b.addEventListener("click", onClick);
+    return b;
+  };
+
+  bar.append(
+    makeBtn("B", "Wrap selection in <b>...</b>", () =>
+      applyTextareaWrap(textarea, note, fieldIndex, originalValue, "<b>", "</b>")
+    ),
+    makeBtn("I", "Wrap selection in <i>...</i>", () =>
+      applyTextareaWrap(textarea, note, fieldIndex, originalValue, "<i>", "</i>")
+    ),
+    makeBtn("BR", "Insert <br> line break", () =>
+      applyTextareaWrap(textarea, note, fieldIndex, originalValue, "<br>", "")
+    )
+  );
+
+  if (note.eligibility === "cloze" && fieldIndex === 0) {
+    bar.append(
+      makeBtn("Hint", "Add or select Cloze ::hint inside active deletion", () =>
+        applyClozeHintHelper(textarea, note, fieldIndex, originalValue)
+      )
+    );
+  }
+
+  return bar;
 }
 
 function renderActiveNote(): void {
@@ -870,12 +1366,7 @@ function renderActiveNote(): void {
     activeNoteBadges.append(revBadge);
   }
 
-  if (note.tags.length > 0) {
-    const tagsBadge = document.createElement("span");
-    tagsBadge.className = "pill pill-readonly";
-    tagsBadge.textContent = `Tags: ${note.tags.join(", ")}`;
-    activeNoteBadges.append(tagsBadge);
-  }
+  renderActiveNoteTags(note);
 
   if (note.eligibility === "readonly") {
     renderReadonlyNoteGuidance(readonlyReasonBox, note.readonlyReason);
@@ -903,12 +1394,15 @@ function renderActiveNote(): void {
       textarea.id = fieldId;
       textarea.rows = note.eligibility === "cloze" && field.index === 0 ? 5 : 3;
       textarea.autocomplete = "off";
+      textarea.dir = "auto";
       textarea.dataset.error = errId;
       textarea.dataset.fieldIndex = String(field.index);
       if (note.eligibility === "cloze" || field.hasHtml || field.hasMedia) {
         textarea.className = "is-monospace";
       }
       textarea.value = getDraftValue(note.noteId, field.index, field.value);
+
+      const toolbar = createFieldToolbar(textarea, note, field.index, field.value);
 
       const hint = document.createElement("span");
       hint.id = hintId;
@@ -934,7 +1428,11 @@ function renderActiveNote(): void {
         onFieldEdited(note, field.index, field.value, textarea.value);
       });
 
-      wrapper.append(label, textarea, hint, errSpan);
+      wrapper.append(label, toolbar, textarea, hint, errSpan);
+      const imageThumbs = renderFieldImageThumbs(field.imageRefs);
+      if (imageThumbs) {
+        wrapper.append(imageThumbs);
+      }
       const audioPlayers = renderFieldAudioPlayers(field.soundRefs);
       if (audioPlayers) {
         wrapper.append(audioPlayers);
@@ -948,6 +1446,7 @@ function renderActiveNote(): void {
       labelSpan.append(small);
 
       const pre = document.createElement("pre");
+      pre.dir = "auto";
       pre.className =
         field.hasHtml || field.hasMedia || note.eligibility === "cloze"
           ? "note-content is-monospace"
@@ -956,6 +1455,10 @@ function renderActiveNote(): void {
 
       wrapper.append(labelSpan, pre);
 
+      const imageThumbs = renderFieldImageThumbs(field.imageRefs);
+      if (imageThumbs) {
+        wrapper.append(imageThumbs);
+      }
       const audioPlayers = renderFieldAudioPlayers(field.soundRefs);
       if (audioPlayers) {
         wrapper.append(audioPlayers);
@@ -998,12 +1501,14 @@ async function runBatchValidation(announceErrors: boolean): Promise<void> {
   if (!state.inspection) return;
   const seq = ++validateSeq;
   const edits = buildBatchEdits();
-  if (edits.length === 0) {
+  const tagEdits = buildBatchTagEdits();
+  if (edits.length === 0 && tagEdits.length === 0) {
     state.fieldErrors = [];
     state.diffs = [];
+    state.tagDiffs = [];
     state.validating = false;
     syncActiveFieldErrors();
-    renderNoteList();
+    patchNoteListItems();
     updateBatchControls();
     return;
   }
@@ -1012,12 +1517,13 @@ async function runBatchValidation(announceErrors: boolean): Promise<void> {
   updateBatchControls();
 
   try {
-    const result = await client.validateBatch(edits);
+    const result = await client.validateBatch(edits, tagEdits);
     if (seq !== validateSeq) return;
     state.fieldErrors = result.fieldErrors;
     state.diffs = result.diffs;
+    state.tagDiffs = result.tagDiffs;
     syncActiveFieldErrors();
-    renderNoteList();
+    patchNoteListItems();
     updateBatchControls();
 
     if (announceErrors && result.fieldErrors.length > 0) {
@@ -1058,6 +1564,7 @@ function onFieldEdited(
     noteMap.set(fieldIndex, nextValue);
   }
 
+  scheduleAutoSave();
   updateBatchControls();
 
   if (validateTimer) clearTimeout(validateTimer);
@@ -1076,7 +1583,7 @@ async function loadNote(noteId: number, scrollOnMobile = false): Promise<void> {
     if (seq !== noteSeq) return;
     state.activeNoteId = detail.noteId;
     state.activeNote = detail;
-    renderNoteList();
+    patchNoteListItems();
     renderActiveNote();
     if (scrollOnMobile && window.matchMedia("(max-width: 56rem)").matches) {
       document.querySelector(".note-editor-panel")?.scrollIntoView({
@@ -1092,6 +1599,16 @@ async function loadNote(noteId: number, scrollOnMobile = false): Promise<void> {
   }
 }
 
+function navigateAdjacentNote(delta: -1 | 1): void {
+  if (!state.activeNoteId || state.items.length === 0) return;
+  const idx = state.items.findIndex((i) => i.noteId === state.activeNoteId);
+  if (idx === -1) return;
+  const next = state.items[idx + delta];
+  if (next) {
+    void loadNote(next.noteId);
+  }
+}
+
 async function runSearch(page = 0): Promise<void> {
   if (!state.inspection) return;
   const seq = ++searchSeq;
@@ -1103,9 +1620,7 @@ async function runSearch(page = 0): Promise<void> {
   let quickFilter: SearchQuickFilter | undefined;
   let onlyNoteIds: number[] | undefined;
   if (state.quickFilter === "edited") {
-    onlyNoteIds = Array.from(state.drafts.entries())
-      .filter(([, m]) => m.size > 0)
-      .map(([id]) => id);
+    onlyNoteIds = Array.from(getEditedNoteIds());
   } else if (state.quickFilter === "errors") {
     onlyNoteIds = Array.from(new Set(state.fieldErrors.map((e) => e.noteId)));
   } else if (state.quickFilter !== "all") {
@@ -1118,8 +1633,10 @@ async function runSearch(page = 0): Promise<void> {
       deckFilter: state.deckFilter || undefined,
       notetypeFilter: state.notetypeFilter || undefined,
       quickFilter,
+      sortBy: state.sortBy,
       onlyNoteIds,
       currentDrafts: buildBatchEdits(),
+      currentTagDrafts: buildBatchTagEdits(),
       page: state.page,
       pageSize: PAGE_SIZE,
     });
@@ -1128,13 +1645,13 @@ async function runSearch(page = 0): Promise<void> {
     state.items = res.items;
 
     const currentVisible = res.items.some((item) => item.noteId === state.activeNoteId);
+    renderNoteList();
     if (!currentVisible && res.items.length > 0) {
       await loadNote(res.items[0].noteId);
+    } else if (res.items.length === 0 && !state.activeNote) {
+      renderActiveNote();
     } else {
-      renderNoteList();
-      if (res.items.length === 0 && !state.activeNote) {
-        renderActiveNote();
-      }
+      updateNoteNavButtons();
     }
   } catch (err) {
     if (seq !== searchSeq) return;
@@ -1150,35 +1667,50 @@ async function runSearch(page = 0): Promise<void> {
   }
 }
 
+function hideDraftRecoveryBanner(): void {
+  pendingSavedRecord = null;
+  if (draftRecoveryBanner) draftRecoveryBanner.hidden = true;
+}
+
 function resetDeckState(message: string): void {
   if (validateTimer) clearTimeout(validateTimer);
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  if (autoSaveTimer) clearTimeout(autoSaveTimer);
   revokeAllAudioUrls();
   searchSeq++;
   noteSeq++;
   validateSeq++;
+  openSeq++;
   noteList.removeAttribute("aria-busy");
+  updateProgressBar(progressBar, null);
+  hideDraftRecoveryBanner();
   client.terminate();
   currentFile = null;
+  currentFingerprint = null;
   state.inspection = null;
   state.query = "";
   state.deckFilter = "";
   state.notetypeFilter = "";
   state.quickFilter = "all";
+  state.sortBy = "default";
   state.page = 0;
   state.totalMatches = 0;
   state.items = [];
   state.activeNoteId = null;
   state.activeNote = null;
   state.drafts.clear();
-  bulkUndoStack = [];
+  state.tagDrafts.clear();
+  undoStack = [];
+  redoStack = [];
   state.fieldErrors = [];
   state.diffs = [];
+  state.tagDiffs = [];
   state.busy = false;
   state.validating = false;
 
   setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, null);
   searchInput.value = "";
+  if (sortSelect) sortSelect.value = "default";
   dropHero.closest(".workstation")?.classList.remove("has-package");
   editorShell.hidden = true;
   errorCard.hidden = true;
@@ -1226,37 +1758,55 @@ async function openPackageFile(
 
   if (validateTimer) clearTimeout(validateTimer);
   if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  if (autoSaveTimer) clearTimeout(autoSaveTimer);
   revokeAllAudioUrls();
   searchSeq++;
   noteSeq++;
   validateSeq++;
+  const seq = ++openSeq;
   noteList.removeAttribute("aria-busy");
+  hideDraftRecoveryBanner();
   client.terminate();
   currentFile = null;
+  currentFingerprint = null;
   errorCard.hidden = true;
   errorCard.replaceChildren();
   state.inspection = null;
   state.drafts.clear();
-  bulkUndoStack = [];
+  state.tagDrafts.clear();
+  undoStack = [];
+  redoStack = [];
   state.fieldErrors = [];
   state.diffs = [];
+  state.tagDiffs = [];
   state.activeNoteId = null;
   state.activeNote = null;
   state.query = initialFilters?.query ?? "";
   state.deckFilter = initialFilters?.deckFilter ?? "";
   state.notetypeFilter = initialFilters?.notetypeFilter ?? "";
   state.quickFilter = initialFilters?.quickFilter ?? "all";
+  state.sortBy = "default";
   state.viewMode = "edit";
   state.page = 0;
   searchInput.value = state.query;
+  if (sortSelect) sortSelect.value = "default";
 
   state.busy = true;
+  updateProgressBar(progressBar, 5);
   updateBatchControls();
   setStatus(`Opening "${file.name}" (${formatBytes(file.size)}) locally…`, "info");
 
   try {
-    const inspection = await client.open(file);
+    const [inspection, fingerprint] = await Promise.all([
+      client.open(file, (ev) => {
+        if (seq === openSeq) updateProgressBar(progressBar, ev.percent);
+      }),
+      computeDeckFingerprint(file),
+    ]);
+    if (seq !== openSeq) return;
+
     currentFile = file;
+    currentFingerprint = fingerprint;
     state.inspection = inspection;
 
     setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, file);
@@ -1282,12 +1832,29 @@ async function openPackageFile(
 
     renderFilterOptions(inspection);
     await runSearch(0);
+    if (seq !== openSeq) return;
+
+    const saved = await loadDeckDrafts(fingerprint);
+    if (seq === openSeq && saved && draftRecoveryBanner && draftRecoveryText) {
+      pendingSavedRecord = saved;
+      const savedNotes = new Set<number>([
+        ...saved.fieldDrafts.map((d) => d.noteId),
+        ...saved.tagDrafts.map((d) => d.noteId),
+      ]);
+      const when = new Date(saved.updatedAt).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      draftRecoveryText.textContent = `Found unsaved local edits from ${when} (${formatCount(savedNotes.size, "note")}) for "${file.name}".`;
+      draftRecoveryBanner.hidden = false;
+    }
 
     setStatus(
       `Loaded "${inspection.fileName}" with ${formatCount(inspection.noteCount, "note")} across ${formatCount(inspection.deckCount, "deck")}.`,
       "info"
     );
   } catch (err) {
+    if (seq !== openSeq) return;
     const code = err instanceof WorkerClientError ? err.code : "CORRUPT_PACKAGE";
     const msg =
       err instanceof Error ? err.message : "Could not open this .apkg package.";
@@ -1295,10 +1862,46 @@ async function openPackageFile(
       showEditorError(code, msg, file);
     }
   } finally {
-    state.busy = false;
-    updateBatchControls();
+    if (seq === openSeq) {
+      updateProgressBar(progressBar, null);
+      state.busy = false;
+      updateBatchControls();
+    }
   }
 }
+
+restoreDraftsBtn?.addEventListener("click", () => {
+  if (!pendingSavedRecord || !state.inspection) return;
+  const saved = pendingSavedRecord;
+  hideDraftRecoveryBanner();
+  pushUndoSnapshot();
+  state.drafts.clear();
+  for (const edit of saved.fieldDrafts) {
+    if (edit.fieldIndex === undefined) continue;
+    let map = state.drafts.get(edit.noteId);
+    if (!map) {
+      map = new Map();
+      state.drafts.set(edit.noteId, map);
+    }
+    map.set(edit.fieldIndex, edit.newValue);
+  }
+  state.tagDrafts.clear();
+  for (const tEdit of saved.tagDrafts) {
+    state.tagDrafts.set(tEdit.noteId, [...tEdit.tags]);
+  }
+  renderActiveNote();
+  void runSearch(state.page);
+  void runBatchValidation(false);
+  showToast("Restored local drafts from browser storage.", { tone: "success" });
+});
+
+discardSavedDraftsBtn?.addEventListener("click", () => {
+  if (currentFingerprint) {
+    void clearDeckDrafts(currentFingerprint);
+  }
+  hideDraftRecoveryBanner();
+  showToast("Discarded saved recovery drafts.", { tone: "info" });
+});
 
 function requestWithDirtyGuard(action: () => void): void {
   if (!hasUnsavedDrafts()) {
@@ -1318,6 +1921,9 @@ replaceKeepBtn.addEventListener("click", () => {
 replaceConfirmBtn.addEventListener("click", () => {
   const action = pendingReplaceAction;
   pendingReplaceAction = null;
+  if (currentFingerprint) {
+    void clearDeckDrafts(currentFingerprint);
+  }
   replaceDialog.close("discard");
   action?.();
 });
@@ -1352,6 +1958,9 @@ setupWindowDropTarget((file) => {
 
 clearDeckBtn.addEventListener("click", () => {
   requestWithDirtyGuard(() => {
+    if (currentFingerprint) {
+      void clearDeckDrafts(currentFingerprint);
+    }
     resetDeckState("Closed the deck. Open another .apkg file whenever you are ready.");
   });
 });
@@ -1382,18 +1991,68 @@ trySampleBtn.addEventListener("click", () => {
   triggerSampleDeck();
 });
 
-deckMissingMediaBtn?.addEventListener("click", () => {
+function handoffEditorFile(targetPath: "/anki-deck-inspector/" | "/anki-apkg-to-csv/", query?: string): void {
   if (!currentFile || state.busy) return;
   const fileToHandoff = currentFile;
   requestWithDirtyGuard(() => {
     void (async () => {
       setStatus(`Preparing local handoff for "${fileToHandoff.name}"…`, "info");
       const saved = await savePendingDeckHandoff(fileToHandoff);
-      window.location.assign(
-        saved ? "/anki-deck-inspector/?handoff=1" : "/anki-deck-inspector/"
-      );
+      const search = new URLSearchParams(query || "");
+      if (saved) search.set("handoff", "1");
+      const qs = search.toString();
+      window.location.assign(qs ? `${targetPath}?${qs}` : targetPath);
     })();
   });
+}
+
+deckMissingMediaBtn?.addEventListener("click", () => {
+  handoffEditorFile("/anki-deck-inspector/");
+});
+
+openInspectorCrossBtn?.addEventListener("click", () => {
+  handoffEditorFile("/anki-deck-inspector/");
+});
+
+openExporterCrossBtn?.addEventListener("click", () => {
+  handoffEditorFile("/anki-apkg-to-csv/");
+});
+
+compareDiffCrossBtn?.addEventListener("click", () => {
+  if (!currentFile || !state.inspection || state.busy) return;
+  if (!hasUnsavedDrafts()) {
+    const fileToHandoff = currentFile;
+    void (async () => {
+      const saved = await savePendingDeckHandoff(fileToHandoff);
+      window.location.assign(saved ? "/anki-deck-diff/?handoff=1" : "/anki-deck-diff/");
+    })();
+    return;
+  }
+  const origFile = currentFile;
+  state.busy = true;
+  updateProgressBar(progressBar, 15);
+  updateBatchControls();
+  setStatus("Exporting draft copy for Deck Diff comparison…", "info");
+  void (async () => {
+    try {
+      const res = await client.exportBatch(
+        buildBatchEdits(),
+        buildBatchTagEdits(),
+        (ev) => updateProgressBar(progressBar, ev.percent)
+      );
+      const editedFile = new File([bytesToBlob(res.bytes, "application/octet-stream")], res.fileName, {
+        type: "application/octet-stream",
+      });
+      const saved = await savePendingDeckPairHandoff(origFile, editedFile);
+      window.location.assign(saved ? "/anki-deck-diff/?handoff=pair" : "/anki-deck-diff/");
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : "Could not prepare diff comparison.", "error");
+    } finally {
+      updateProgressBar(progressBar, null);
+      state.busy = false;
+      updateBatchControls();
+    }
+  })();
 });
 
 searchForm.addEventListener("submit", (event) => {
@@ -1405,6 +2064,7 @@ searchForm.addEventListener("submit", (event) => {
   state.query = searchInput.value;
   state.deckFilter = deckFilter.value;
   state.notetypeFilter = notetypeFilter.value;
+  if (sortSelect) state.sortBy = (sortSelect.value as SearchSortBy) || "default";
   void runSearch(0);
 });
 
@@ -1437,6 +2097,11 @@ notetypeFilter.addEventListener("change", () => {
   void runSearch(0);
 });
 
+sortSelect?.addEventListener("change", () => {
+  state.sortBy = (sortSelect.value as SearchSortBy) || "default";
+  void runSearch(0);
+});
+
 resetFiltersBtn.addEventListener("click", () => {
   if (searchDebounceTimer) {
     clearTimeout(searchDebounceTimer);
@@ -1445,10 +2110,12 @@ resetFiltersBtn.addEventListener("click", () => {
   searchInput.value = "";
   deckFilter.value = "";
   notetypeFilter.value = "";
+  if (sortSelect) sortSelect.value = "default";
   state.query = "";
   state.deckFilter = "";
   state.notetypeFilter = "";
   state.quickFilter = "all";
+  state.sortBy = "default";
   updateBatchControls();
   void runSearch(0);
 });
@@ -1461,6 +2128,9 @@ mobileBackToListBtn?.addEventListener("click", () => {
   const currentBtn = noteList.querySelector<HTMLButtonElement>('.note-list-btn[aria-current="true"]');
   (currentBtn ?? noteList.querySelector<HTMLButtonElement>(".note-list-btn"))?.focus();
 });
+
+prevNoteBtn?.addEventListener("click", () => navigateAdjacentNote(-1));
+nextNoteBtn?.addEventListener("click", () => navigateAdjacentNote(1));
 
 prevPageBtn.addEventListener("click", () => {
   if (state.page > 0) {
@@ -1491,35 +2161,61 @@ noteList.addEventListener("keydown", (event) => {
   buttons[nextIdx]?.focus();
 });
 
+noteTagAddBtn?.addEventListener("click", () => addTagsFromInput());
+noteTagInput?.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === ",") {
+    event.preventDefault();
+    addTagsFromInput();
+  }
+});
+
 undoNoteBtn.addEventListener("click", () => {
   const note = state.activeNote;
   if (!note) return;
   state.drafts.delete(note.noteId);
+  state.tagDrafts.delete(note.noteId);
+  scheduleAutoSave();
   syncActiveItemPreviewInList();
   renderActiveNote();
   void runBatchValidation(false);
   setStatus(`Reverted unsaved edits for Note ${note.noteId}.`, "info");
 });
 
-undoBulkBtn.addEventListener("click", () => {
-  const prev = bulkUndoStack.pop();
+function performUndo(): void {
+  const prev = undoStack.pop();
   if (!prev) return;
-  state.drafts = prev;
-  renderActiveNote();
-  void runSearch(state.page);
-  void runBatchValidation(false);
-  setStatus("Undid last bulk find & replace.", "info");
-});
+  redoStack.push(captureSnapshot());
+  applySnapshot(prev);
+  setStatus("Undid last edit batch.", "info");
+}
+
+function performRedo(): void {
+  const next = redoStack.pop();
+  if (!next) return;
+  undoStack.push(captureSnapshot());
+  if (undoStack.length > MAX_HISTORY_SNAPSHOTS) {
+    undoStack.shift();
+  }
+  applySnapshot(next);
+  setStatus("Redid edit batch.", "info");
+}
+
+undoBulkBtn.addEventListener("click", performUndo);
+redoBtn?.addEventListener("click", performRedo);
 
 function openDiffReviewDialog(): void {
   diffDialogList.replaceChildren();
   const changedDiffs = state.diffs.filter((d) => d.changed);
+  const changedTagDiffs = state.tagDiffs.filter((d) => d.changed);
   const errorCount = state.fieldErrors.length;
+  const touchedNotes = new Set<number>([
+    ...changedDiffs.map((d) => d.noteId),
+    ...changedTagDiffs.map((d) => d.noteId),
+  ]);
 
-  diffDialogSummary.textContent = `${formatCount(changedDiffs.length, "changed field")} across ${formatCount(
-    new Set(changedDiffs.map((d) => d.noteId)).size,
-    "note"
-  )}.`;
+  diffDialogSummary.textContent = `${formatCount(changedDiffs.length, "changed field")}${
+    changedTagDiffs.length > 0 ? ` and ${formatCount(changedTagDiffs.length, "tag update")}` : ""
+  } across ${formatCount(touchedNotes.size, "note")}.`;
 
   if (errorCount > 0) {
     diffDialogErrorBanner.hidden = false;
@@ -1547,6 +2243,26 @@ function openDiffReviewDialog(): void {
     diffDialogList.append(card);
   }
 
+  for (const tDiff of changedTagDiffs) {
+    const card = createTagDiffCard({
+      label: `Note ${tDiff.noteId} · ${tDiff.deckName} · Tags`,
+      beforeTags: tDiff.beforeTags,
+      afterTags: tDiff.afterTags,
+      added: tDiff.added,
+      removed: tDiff.removed,
+    });
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "button button-outline button-small";
+    jumpBtn.textContent = "Edit note";
+    jumpBtn.addEventListener("click", () => {
+      diffDialog.close("jump");
+      void loadNote(tDiff.noteId);
+    });
+    card.querySelector(".diff-review-head")?.append(jumpBtn);
+    diffDialogList.append(card);
+  }
+
   updateBatchControls();
   diffDialog.showModal();
 }
@@ -1563,7 +2279,11 @@ diffDialog.addEventListener("close", () => {
   diffDialog.returnValue = "";
 });
 
-async function handleExport(edits: BatchNoteEdit[], fromDialog = false): Promise<void> {
+async function handleExport(
+  edits: BatchNoteEdit[],
+  tagEdits: BatchTagEdit[],
+  fromDialog = false
+): Promise<void> {
   if (!state.inspection) return;
   if (validateTimer) {
     clearTimeout(validateTimer);
@@ -1571,16 +2291,18 @@ async function handleExport(edits: BatchNoteEdit[], fromDialog = false): Promise
   }
 
   state.busy = true;
+  updateProgressBar(progressBar, 5);
   updateBatchControls();
 
   try {
-    if (edits.length > 0) {
-      const validation = await client.validateBatch(edits);
+    if (edits.length > 0 || tagEdits.length > 0) {
+      const validation = await client.validateBatch(edits, tagEdits);
       state.fieldErrors = validation.fieldErrors;
       state.diffs = validation.diffs;
+      state.tagDiffs = validation.tagDiffs;
       if (!validation.valid) {
         syncActiveFieldErrors();
-        renderNoteList();
+        patchNoteListItems();
         updateBatchControls();
         const firstErr = validation.fieldErrors[0];
         setStatus(firstErr?.message ?? "Fix validation errors before exporting.", "error");
@@ -1594,25 +2316,32 @@ async function handleExport(edits: BatchNoteEdit[], fromDialog = false): Promise
       }
     }
 
-    const result = await client.exportBatch(edits);
+    const result = await client.exportBatch(edits, tagEdits, (ev) =>
+      updateProgressBar(progressBar, ev.percent)
+    );
     triggerApkgDownload(result.bytes, result.fileName);
+
+    if (currentFingerprint) {
+      void clearDeckDrafts(currentFingerprint);
+      hideDraftRecoveryBanner();
+    }
 
     if (fromDialog && diffDialog.open) {
       diffDialog.close("exported");
     }
 
-    setStatus(
+    const msg =
       result.mode === "noop" || result.editedNoteCount === 0
         ? `Exported "${result.fileName}" (exact copy of original deck).`
-        : `Exported "${result.fileName}" with edits to ${formatCount(result.editedNoteCount, "note")} (${formatPackageFormatFriendly(result.format)}).`,
-      "info"
-    );
+        : `Exported "${result.fileName}" with edits to ${formatCount(result.editedNoteCount, "note")} (${formatPackageFormatFriendly(result.format)}).`;
+    setStatus(msg, "info");
+    showToast(msg, { tone: "success" });
   } catch (err) {
     if (err instanceof WorkerClientError) {
       if (err.fieldErrors.length > 0) {
         state.fieldErrors = err.fieldErrors;
         syncActiveFieldErrors();
-        renderNoteList();
+        patchNoteListItems();
       }
       if (err.code !== "CANCELLED") {
         setStatus(err.message, "error");
@@ -1621,21 +2350,22 @@ async function handleExport(edits: BatchNoteEdit[], fromDialog = false): Promise
       setStatus("Unexpected error while exporting package.", "error");
     }
   } finally {
+    updateProgressBar(progressBar, null);
     state.busy = false;
     updateBatchControls();
   }
 }
 
 exportBatchBtn.addEventListener("click", () => {
-  void handleExport(buildBatchEdits(), false);
+  void handleExport(buildBatchEdits(), buildBatchTagEdits(), false);
 });
 
 diffDialogExport.addEventListener("click", () => {
-  void handleExport(buildBatchEdits(), true);
+  void handleExport(buildBatchEdits(), buildBatchTagEdits(), true);
 });
 
 exportNoopBtn.addEventListener("click", () => {
-  void handleExport([], false);
+  void handleExport([], [], false);
 });
 
 modeEditBtn.addEventListener("click", () => {
@@ -1650,6 +2380,22 @@ modePreviewBtn.addEventListener("click", () => {
   syncViewModeUi();
   renderActiveNotePreview();
 });
+
+function getActiveQuickFilterParams(): {
+  quickFilter?: SearchQuickFilter;
+  onlyNoteIds?: number[];
+} {
+  if (state.quickFilter === "edited") {
+    return { onlyNoteIds: Array.from(getEditedNoteIds()) };
+  }
+  if (state.quickFilter === "errors") {
+    return { onlyNoteIds: Array.from(new Set(state.fieldErrors.map((e) => e.noteId))) };
+  }
+  if (state.quickFilter !== "all") {
+    return { quickFilter: state.quickFilter };
+  }
+  return {};
+}
 
 function resetBulkReplaceDialog(): void {
   pendingBulkPreview = null;
@@ -1669,17 +2415,7 @@ async function runBulkReplacePreview(): Promise<void> {
   bulkReplaceSamples.replaceChildren();
   bulkReplaceSummary.textContent = "Scanning notes in worker…";
 
-  let quickFilter: SearchQuickFilter | undefined;
-  let onlyNoteIds: number[] | undefined;
-  if (state.quickFilter === "edited") {
-    onlyNoteIds = Array.from(state.drafts.entries())
-      .filter(([, m]) => m.size > 0)
-      .map(([id]) => id);
-  } else if (state.quickFilter === "errors") {
-    onlyNoteIds = Array.from(new Set(state.fieldErrors.map((e) => e.noteId)));
-  } else if (state.quickFilter !== "all") {
-    quickFilter = state.quickFilter;
-  }
+  const { quickFilter, onlyNoteIds } = getActiveQuickFilterParams();
 
   try {
     const res = await client.previewBulkReplace({
@@ -1756,7 +2492,7 @@ bulkApplyBtn.addEventListener("click", () => {
     return;
   }
   const applied = pendingBulkPreview;
-  bulkUndoStack.push(cloneDrafts(state.drafts));
+  pushUndoSnapshot();
   const revertedKeys = new Set(
     (applied.revertedTargets ?? []).map((t) => `${t.noteId}:${t.fieldIndex}`)
   );
@@ -1781,16 +2517,20 @@ bulkApplyBtn.addEventListener("click", () => {
     }
     map.set(edit.fieldIndex, edit.newValue);
   }
+  scheduleAutoSave();
   bulkReplaceDialog.close("applied");
   if (state.activeNote) {
     renderActiveNote();
   }
   void runSearch(state.page);
   void runBatchValidation(true);
-  setStatus(
-    `Applied bulk replacement to ${formatCount(applied.matchedFieldsCount, "field")} across ${formatCount(applied.matchedNotesCount, "note")} in tab drafts.`,
-    "info"
-  );
+  const msg = `Applied bulk replacement to ${formatCount(applied.matchedFieldsCount, "field")} across ${formatCount(applied.matchedNotesCount, "note")} in drafts.`;
+  setStatus(msg, "info");
+  showToast(msg, {
+    tone: "success",
+    actionLabel: "Undo",
+    onAction: performUndo,
+  });
 });
 
 bulkReplaceClose.addEventListener("click", () => bulkReplaceDialog.close("close"));
@@ -1798,6 +2538,141 @@ bulkReplaceCancel.addEventListener("click", () => bulkReplaceDialog.close("cance
 bulkReplaceDialog.addEventListener("close", () => {
   bulkReplaceDialog.returnValue = "";
 });
+
+// Bulk Tags dialog
+function resetBulkTagsDialog(): void {
+  pendingBulkTagPreview = null;
+  if (bulkTagsApplyBtn) bulkTagsApplyBtn.disabled = true;
+  if (bulkTagsSummary) bulkTagsSummary.textContent = "Enter a tag name and click Preview tag changes.";
+  if (bulkTagsError) {
+    bulkTagsError.hidden = true;
+    bulkTagsError.textContent = "";
+  }
+  bulkTagsSamples?.replaceChildren();
+  if (bulkTagNewWrap && bulkTagActionSelect) {
+    bulkTagNewWrap.hidden = bulkTagActionSelect.value !== "rename";
+  }
+}
+
+async function runBulkTagsPreview(): Promise<void> {
+  if (!state.inspection || !bulkTagActionSelect || !bulkTagScopeSelect || !bulkTagInput) return;
+  const seq = ++bulkTagSeq;
+  pendingBulkTagPreview = null;
+  if (bulkTagsApplyBtn) bulkTagsApplyBtn.disabled = true;
+  if (bulkTagsError) bulkTagsError.hidden = true;
+  bulkTagsSamples?.replaceChildren();
+  if (bulkTagsSummary) bulkTagsSummary.textContent = "Scanning tags in worker…";
+
+  const { quickFilter, onlyNoteIds } = getActiveQuickFilterParams();
+  try {
+    const res = await client.previewBulkTags({
+      action: (bulkTagActionSelect.value as "add" | "remove" | "rename") || "add",
+      tag: bulkTagInput.value,
+      newTag: bulkTagNewInput?.value ?? "",
+      scope: (bulkTagScopeSelect.value as "filtered" | "all") || "filtered",
+      query: state.query,
+      deckFilter: state.deckFilter || undefined,
+      notetypeFilter: state.notetypeFilter || undefined,
+      quickFilter,
+      onlyNoteIds,
+      currentDrafts: buildBatchEdits(),
+      currentTagDrafts: buildBatchTagEdits(),
+    });
+    if (seq !== bulkTagSeq) return;
+
+    if (res.error) {
+      if (bulkTagsError) {
+        bulkTagsError.hidden = false;
+        bulkTagsError.textContent = res.error;
+      }
+      if (bulkTagsSummary) bulkTagsSummary.textContent = "";
+      return;
+    }
+
+    if (bulkTagsSummary) {
+      bulkTagsSummary.textContent =
+        res.matchedNotesCount === 0
+          ? "0 notes would change tags."
+          : `${formatCount(res.matchedNotesCount, "note")} will have tags updated.`;
+    }
+
+    for (const diff of res.sampleDiffs) {
+      bulkTagsSamples?.append(
+        createTagDiffCard({
+          label: `Note ${diff.noteId} · ${diff.deckName}`,
+          beforeTags: diff.beforeTags,
+          afterTags: diff.afterTags,
+          added: diff.added,
+          removed: diff.removed,
+        })
+      );
+    }
+
+    pendingBulkTagPreview = res;
+    if (bulkTagsApplyBtn) {
+      bulkTagsApplyBtn.disabled = !res.valid || res.proposedEdits.length === 0;
+    }
+  } catch (err) {
+    if (seq !== bulkTagSeq) return;
+    if (bulkTagsError) {
+      bulkTagsError.hidden = false;
+      bulkTagsError.textContent = err instanceof Error ? err.message : "Could not preview tag changes.";
+    }
+  }
+}
+
+openBulkTagsBtn?.addEventListener("click", () => {
+  if (!state.inspection || state.busy || !bulkTagsDialog) return;
+  resetBulkTagsDialog();
+  bulkTagsDialog.showModal();
+  bulkTagInput?.focus();
+});
+
+bulkTagActionSelect?.addEventListener("change", () => {
+  if (bulkTagNewWrap) {
+    bulkTagNewWrap.hidden = bulkTagActionSelect.value !== "rename";
+  }
+});
+
+bulkTagsPreviewBtn?.addEventListener("click", () => {
+  void runBulkTagsPreview();
+});
+
+bulkTagsApplyBtn?.addEventListener("click", () => {
+  if (!pendingBulkTagPreview || !pendingBulkTagPreview.valid || pendingBulkTagPreview.proposedEdits.length === 0) {
+    return;
+  }
+  const applied = pendingBulkTagPreview;
+  pushUndoSnapshot();
+  for (const edit of applied.proposedEdits) {
+    state.tagDrafts.set(edit.noteId, [...edit.tags]);
+  }
+  scheduleAutoSave();
+  bulkTagsDialog?.close("applied");
+  if (state.activeNote) {
+    renderActiveNote();
+  }
+  void runSearch(state.page);
+  void runBatchValidation(true);
+  const msg = `Updated tags on ${formatCount(applied.matchedNotesCount, "note")} in drafts.`;
+  setStatus(msg, "info");
+  showToast(msg, {
+    tone: "success",
+    actionLabel: "Undo",
+    onAction: performUndo,
+  });
+});
+
+bulkTagsClose?.addEventListener("click", () => bulkTagsDialog?.close("close"));
+bulkTagsCancel?.addEventListener("click", () => bulkTagsDialog?.close("cancel"));
+bulkTagsDialog?.addEventListener("close", () => {
+  if (bulkTagsDialog) bulkTagsDialog.returnValue = "";
+});
+
+openShortcutsBtn?.addEventListener("click", () => {
+  shortcutsDialog?.showModal();
+});
+shortcutsClose?.addEventListener("click", () => shortcutsDialog?.close("close"));
 
 window.addEventListener("beforeunload", (event) => {
   if (hasUnsavedDrafts()) {
@@ -1811,29 +2686,65 @@ window.addEventListener("pagehide", () => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (!state.inspection) return;
   if (document.querySelector("dialog[open]")) return;
+
+  const active = document.activeElement as HTMLElement | null;
+  const isTypingTarget =
+    active &&
+    (active.tagName === "INPUT" ||
+      active.tagName === "TEXTAREA" ||
+      active.tagName === "SELECT" ||
+      active.isContentEditable);
+
+  if (event.key === "?" && !isTypingTarget && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    shortcutsDialog?.showModal();
+    return;
+  }
+
+  if (!state.inspection) return;
 
   if (
     event.key === "/" &&
     !event.ctrlKey &&
     !event.metaKey &&
     !event.altKey &&
-    !event.shiftKey
+    !event.shiftKey &&
+    !isTypingTarget
   ) {
-    const active = document.activeElement as HTMLElement | null;
-    const isTypingTarget =
-      active &&
-      (active.tagName === "INPUT" ||
-        active.tagName === "TEXTAREA" ||
-        active.tagName === "SELECT" ||
-        active.isContentEditable);
-    if (!isTypingTarget) {
-      event.preventDefault();
-      searchInput.focus();
-      searchInput.select();
+    event.preventDefault();
+    searchInput.focus();
+    searchInput.select();
+    return;
+  }
+
+  if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+    event.preventDefault();
+    navigateAdjacentNote(event.key === "ArrowDown" ? 1 : -1);
+    return;
+  }
+
+  if (event.altKey && event.key.toLowerCase() === "p" && state.activeNote) {
+    event.preventDefault();
+    state.viewMode = state.viewMode === "edit" ? "preview" : "edit";
+    syncViewModeUi();
+    if (state.viewMode === "preview") {
+      renderActiveNotePreview();
     }
     return;
+  }
+
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z" && !isTypingTarget) {
+    if (event.shiftKey && redoStack.length > 0) {
+      event.preventDefault();
+      performRedo();
+      return;
+    }
+    if (!event.shiftKey && undoStack.length > 0) {
+      event.preventDefault();
+      performUndo();
+      return;
+    }
   }
 
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
@@ -1843,7 +2754,7 @@ document.addEventListener("keydown", (event) => {
         openDiffReviewDialog();
       });
     } else if (!exportBatchBtn.disabled) {
-      void handleExport([], false);
+      void handleExport([], [], false);
     }
   }
 });

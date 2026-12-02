@@ -260,8 +260,154 @@ function seoStaticAssetsPlugin(): Plugin {
   };
 }
 
+const NAV_ITEMS: { href: string; label: string }[] = [
+  { href: "/", label: "Overview" },
+  { href: "/anki-deck-editor/", label: "Deck Editor" },
+  { href: "/anki-deck-inspector/", label: "Deck Inspector" },
+  { href: "/anki-apkg-to-csv/", label: "APKG to CSV" },
+  { href: "/anki-deck-diff/", label: "Deck Diff" },
+];
+
+const FOOTER_CAPTIONS: Record<string, string> = {
+  "/": "Anki Toolbox — client-side <code>.apkg</code> tools",
+  "/anki-deck-editor/": "Anki Toolbox — client-side <code>.apkg</code> editor",
+  "/anki-deck-inspector/": "Anki Toolbox — client-side <code>.apkg</code> inspector",
+  "/anki-apkg-to-csv/": "Anki Toolbox — client-side <code>.apkg</code> to CSV converter",
+  "/anki-deck-diff/": "Anki Toolbox — client-side <code>.apkg</code> diff tool",
+  "/404.html": "Anki Toolbox — client-side <code>.apkg</code> tools",
+};
+
+function resolveRouteFromPath(rawPath: string): string {
+  if (rawPath === "/404.html") return "/404.html";
+  if (rawPath === "/index.html" || rawPath === "/") return "/";
+  const normalized = rawPath.replace(/\/index\.html$/, "/");
+  return FOOTER_CAPTIONS[normalized] ? normalized : "/";
+}
+
+const HEAD_THEME_SNIPPET = `<script>
+      try {
+        var s = localStorage.getItem("anki-toolbox-color-scheme");
+        if (s === "light" || s === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = s;
+        }
+      } catch (e) {}
+    </script>`;
+
+function buildSharedHeader(activeRoute: string): string {
+  const navLinks = NAV_ITEMS.map((item) => {
+    const current = item.href === activeRoute ? ' aria-current="page"' : "";
+    return `            <li><a href="${item.href}"${current}>${item.label}</a></li>`;
+  }).join("\n");
+
+  return `<header class="masthead" id="site-header">
+      <div class="header-inner">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span>Anki Toolbox</span>
+        </a>
+
+        <div class="privacy">
+          <span class="privacy-dot" aria-hidden="true"></span>
+          <span>Processing stays on your device</span>
+        </div>
+
+        <nav class="site-nav" aria-label="Primary">
+          <button
+            class="menu-button"
+            type="button"
+            popovertarget="site-menu"
+            popovertargetaction="toggle"
+            aria-controls="site-menu"
+            aria-expanded="false"
+          >
+            <span>Menu</span>
+          </button>
+          <ul id="site-menu" class="site-menu" popover="auto">
+${navLinks}
+          </ul>
+        </nav>
+
+        <div class="theme-menu-wrap">
+          <button
+            id="theme-toggle"
+            class="theme-toggle"
+            type="button"
+            popovertarget="theme-menu"
+            popovertargetaction="toggle"
+            aria-controls="theme-menu"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-label="Theme: Auto"
+            title="Theme"
+          >
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+            </svg>
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+            </svg>
+          </button>
+          <div id="theme-menu" class="theme-menu" role="menu" popover="auto" aria-label="Color theme">
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="dark" aria-checked="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+              </svg>
+              <span>Dark Mode</span>
+            </button>
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="light" aria-checked="false">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+              </svg>
+              <span>Light Mode</span>
+            </button>
+            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="auto" aria-checked="true">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <path d="M8 21h8M12 17v4" />
+              </svg>
+              <span>Auto</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </header>`;
+}
+
+function buildSharedFooter(activeRoute: string): string {
+  const caption = FOOTER_CAPTIONS[activeRoute] ?? FOOTER_CAPTIONS["/"];
+  const links = NAV_ITEMS.map((item) => {
+    const current = item.href === activeRoute ? ' aria-current="page"' : "";
+    return `        <a href="${item.href}"${current}>${item.label}</a>`;
+  }).join("\n");
+
+  return `<footer class="site-footer">
+      <span>${caption}</span>
+      <nav class="footer-links" aria-label="Footer">
+${links}
+      </nav>
+    </footer>`;
+}
+
+function sharedHtmlPartialsPlugin(): Plugin {
+  return {
+    name: "anki-toolbox-shared-html-partials",
+    transformIndexHtml: {
+      order: "pre",
+      handler(html, ctx) {
+        const activeRoute = resolveRouteFromPath(ctx.path);
+        return html
+          .replace("<!-- @include:head-theme -->", HEAD_THEME_SNIPPET)
+          .replace("<!-- @include:header -->", buildSharedHeader(activeRoute))
+          .replace("<!-- @include:footer -->", buildSharedFooter(activeRoute));
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [seoStaticAssetsPlugin()],
+  plugins: [sharedHtmlPartialsPlugin(), seoStaticAssetsPlugin()],
   build: {
     target: "esnext",
     rollupOptions: {

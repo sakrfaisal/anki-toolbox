@@ -7,6 +7,7 @@ import {
   BatchEditError,
   EngineError,
   type SerializedEngineError,
+  type WorkerProgressStage,
   type WorkerRequest,
   type WorkerResponse,
 } from "../engine/types.ts";
@@ -42,6 +43,22 @@ function requireSession(): ApkgSession {
   return activeSession;
 }
 
+function postProgress(
+  requestId: number,
+  stage: WorkerProgressStage,
+  percent: number,
+  message: string
+): void {
+  const response: WorkerResponse = {
+    type: "progress",
+    requestId,
+    stage,
+    percent,
+    message,
+  };
+  self.postMessage(response);
+}
+
 self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
 
@@ -55,10 +72,15 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
         );
       }
 
+      postProgress(msg.requestId, "reading-zip", 5, "Loading SQLite engine…");
       const SQL = await getSql();
       const buffer = await msg.file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
-      const session = ApkgSession.open(bytes, msg.file.name, SQL);
+      const session = ApkgSession.open(bytes, msg.file.name, SQL, {
+        ownSourceBytes: true,
+        onProgress: (stage, percent, message) =>
+          postProgress(msg.requestId, stage, percent, message),
+      });
       const inspection = session.inspect();
       activeSession = session;
 
@@ -78,8 +100,10 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
         deckFilter: msg.deckFilter,
         notetypeFilter: msg.notetypeFilter,
         quickFilter: msg.quickFilter,
+        sortBy: msg.sortBy,
         onlyNoteIds: msg.onlyNoteIds,
         currentDrafts: msg.currentDrafts,
+        currentTagDrafts: msg.currentTagDrafts,
         page: msg.page,
         pageSize: msg.pageSize,
       });
@@ -125,13 +149,14 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
 
     if (msg.type === "validate-batch") {
       const session = requireSession();
-      const validation = session.validateBatch(msg.edits);
+      const validation = session.validateBatch(msg.edits, msg.tagEdits ?? []);
       const response: WorkerResponse = {
         type: "batch-validated",
         requestId: msg.requestId,
         valid: validation.valid,
         fieldErrors: validation.fieldErrors,
         diffs: validation.diffs,
+        tagDiffs: validation.tagDiffs,
       };
       self.postMessage(response);
       return;
@@ -140,7 +165,11 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
     if (msg.type === "export-batch") {
       const session = requireSession();
       try {
-        const result = await session.exportBatch(msg.edits);
+        const result = await session.exportBatch(
+          msg.edits,
+          msg.tagEdits ?? [],
+          (stage, percent, message) => postProgress(msg.requestId, stage, percent, message)
+        );
         const response: WorkerResponse = {
           type: "exported",
           requestId: msg.requestId,
@@ -163,6 +192,18 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
         }
         throw err;
       }
+      return;
+    }
+
+    if (msg.type === "preview-table") {
+      const session = requireSession();
+      const result = session.previewTable(msg.options);
+      const response: WorkerResponse = {
+        type: "table-preview",
+        requestId: msg.requestId,
+        result,
+      };
+      self.postMessage(response);
       return;
     }
 
@@ -190,25 +231,55 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
+    if (msg.type === "preview-bulk-tags") {
+      const session = requireSession();
+      const result = session.previewBulkTags(msg.params);
+      const response: WorkerResponse = {
+        type: "bulk-tags-preview",
+        requestId: msg.requestId,
+        result,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (msg.type === "export-pruned-media") {
+      const session = requireSession();
+      postProgress(msg.requestId, "packaging", 40, "Pruning unused media files…");
+      const result = await session.exportPrunedMedia(msg.namesToRemove);
+      postProgress(msg.requestId, "done", 100, "Pruned package ready.");
+      const response: WorkerResponse = {
+        type: "pruned-media-exported",
+        requestId: msg.requestId,
+        result,
+      };
+      self.postMessage(response, { transfer: [result.bytes.buffer] });
+      return;
+    }
+
     if (msg.type === "diff-decks") {
-      const readSnapshot = async (file: File): Promise<DeckDiffSnapshot> => {
+      const readSnapshot = async (file: File, basePct: number, label: string): Promise<DeckDiffSnapshot> => {
         if (file.size > PACKAGE_LIMITS.maxArchiveBytes) {
           throw new EngineError(
             "ARCHIVE_TOO_LARGE",
             `Package "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(1)} MiB, exceeding the ${PACKAGE_LIMITS.maxArchiveBytes / (1024 * 1024)} MiB limit.`
           );
         }
+        postProgress(msg.requestId, "reading-zip", basePct, `Reading ${label}…`);
         const SQL = await getSql();
         const bytes = new Uint8Array(await file.arrayBuffer());
         const tempSession = ApkgSession.open(bytes, file.name, SQL, {
           retainSourceBytes: false,
+          ownSourceBytes: true,
         });
         return tempSession.extractDiffSnapshot();
       };
 
-      const snapA = await readSnapshot(msg.fileA);
-      const snapB = await readSnapshot(msg.fileB);
+      const snapA = await readSnapshot(msg.fileA, 15, "Deck A");
+      const snapB = await readSnapshot(msg.fileB, 55, "Deck B");
+      postProgress(msg.requestId, "comparing", 85, "Comparing notes and media…");
       const report = compareDeckSnapshots(snapA, snapB, msg.matchMode);
+      postProgress(msg.requestId, "done", 100, "Comparison ready.");
       const response: WorkerResponse = {
         type: "decks-diffed",
         requestId: msg.requestId,

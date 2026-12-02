@@ -1,5 +1,6 @@
 import { formatClozeCardText } from "../engine/cloze.ts";
 import type { MediaFileResult, NoteDetail } from "../engine/types.ts";
+import { bytesToBlob } from "./dom.ts";
 
 const ALLOWED_TAGS = new Set([
   "div",
@@ -131,11 +132,7 @@ function appendSanitizedChildren(
       } else {
         void ctx.getMedia(rawSrc).then((media) => {
           if (!media || !img.isConnected) return;
-          const copy = new Uint8Array(media.bytes.byteLength);
-          copy.set(media.bytes);
-          const url = URL.createObjectURL(
-            new Blob([copy.buffer], { type: media.mimeType })
-          );
+          const url = URL.createObjectURL(bytesToBlob(media.bytes, media.mimeType));
           ctx.registerBlobUrl(`img:${rawSrc}`, url);
           img.src = url;
         });
@@ -206,6 +203,7 @@ export function renderNotePreview(
 
     const cardBody = document.createElement("div");
     cardBody.className = "preview-study-card";
+    cardBody.dir = "auto";
 
     const extraSection = document.createElement("div");
     extraSection.className = "preview-extra-fields";
@@ -231,6 +229,7 @@ export function renderNotePreview(
           cap.textContent = note.fields[i].name;
           const content = document.createElement("div");
           content.className = "preview-rich-text";
+          content.dir = "auto";
           content.append(buildSanitizedFragment(val, ctx));
           block.append(cap, content);
           extraSection.append(block);
@@ -309,6 +308,7 @@ export function renderNotePreview(
       cap.textContent = frontFieldName;
       const content = document.createElement("div");
       content.className = "preview-rich-text";
+      content.dir = "auto";
       content.append(buildSanitizedFragment(fieldValues[frontIdx] ?? "", ctx));
       cardBox.append(cap, content);
       return;
@@ -331,6 +331,7 @@ export function renderNotePreview(
       cap.textContent = note.fields[i].name;
       const content = document.createElement("div");
       content.className = "preview-rich-text";
+      content.dir = "auto";
       content.append(buildSanitizedFragment(val, ctx));
       block.append(cap, content);
       cardBox.append(block);

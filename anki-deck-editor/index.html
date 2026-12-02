@@ -4,14 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
-    <script>
-      try {
-        var s = localStorage.getItem("anki-toolbox-color-scheme");
-        if (s === "light" || s === "dark") {
-          document.querySelector('meta[name="color-scheme"]').content = s;
-        }
-      } catch (e) {}
-    </script>
+    <!-- @include:head-theme -->
     <meta
       name="description"
       content="Search, edit Basic and Cloze cards, review all diffs, and export Anki .apkg decks privately in your browser."
@@ -23,84 +16,7 @@
   <body>
     <a href="#main-content" class="skip-link">Skip to main content</a>
 
-    <header class="masthead" id="site-header">
-      <div class="header-inner">
-        <a class="brand" href="/">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span>Anki Toolbox</span>
-        </a>
-
-        <div class="privacy">
-          <span class="privacy-dot" aria-hidden="true"></span>
-          <span>Processing stays on your device</span>
-        </div>
-
-        <nav class="site-nav" aria-label="Primary">
-            <button
-              class="menu-button"
-              type="button"
-              popovertarget="site-menu"
-              popovertargetaction="toggle"
-              aria-controls="site-menu"
-              aria-expanded="false"
-            >
-              <span>Menu</span>
-            </button>
-            <ul id="site-menu" class="site-menu" popover="auto">
-              <li><a href="/">Overview</a></li>
-              <li><a href="/anki-deck-editor/" aria-current="page">Deck Editor</a></li>
-              <li><a href="/anki-deck-inspector/">Deck Inspector</a></li>
-              <li><a href="/anki-apkg-to-csv/">APKG to CSV</a></li>
-              <li><a href="/anki-deck-diff/">Deck Diff</a></li>
-            </ul>
-          </nav>
-
-        <div class="theme-menu-wrap">
-          <button
-            id="theme-toggle"
-            class="theme-toggle"
-            type="button"
-            popovertarget="theme-menu"
-            popovertargetaction="toggle"
-            aria-controls="theme-menu"
-            aria-haspopup="menu"
-            aria-expanded="false"
-            aria-label="Theme: Auto"
-            title="Theme"
-          >
-            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
-            </svg>
-            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-            </svg>
-          </button>
-          <div id="theme-menu" class="theme-menu" role="menu" popover="auto" aria-label="Color theme">
-            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="dark" aria-checked="false">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
-              </svg>
-              <span>Dark Mode</span>
-            </button>
-            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="light" aria-checked="false">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="4" />
-                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-              </svg>
-              <span>Light Mode</span>
-            </button>
-            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="auto" aria-checked="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2" y="3" width="20" height="14" rx="2" />
-                <path d="M8 21h8M12 17v4" />
-              </svg>
-              <span>Auto</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </header>
+    <!-- @include:header -->
 
     <main class="workstation" id="main-content" tabindex="-1">
       <section class="library-hero library-hero-compact" id="drop-hero" aria-labelledby="editor-heading">
@@ -136,7 +52,7 @@
                 Works with modern &amp; classic Anki decks (<code>.apkg</code>) · up to 50 MiB · processed in your browser, never uploaded.
               </p>
               <p id="editor-privacy-proof" class="privacy-proof privacy-proof-hero">
-                Your original file on disk is never modified. Draft edits live in this tab only and are erased if you close or reload before downloading.
+                Your original file on disk is never modified. Draft edits auto-save locally in your browser for crash recovery (never uploaded) and are cleared when you export or discard.
               </p>
             </div>
             <button type="button" id="try-sample-btn" class="button button-quiet">
@@ -160,6 +76,16 @@
       </section>
 
       <p id="status-banner" class="status-banner" role="status" aria-live="polite"></p>
+      <div id="progress-bar" class="progress-track" role="progressbar" aria-label="Deck processing progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+        <span class="progress-track-fill"></span>
+      </div>
+      <div id="draft-recovery-banner" class="notice-box draft-recovery-banner" hidden>
+        <span id="draft-recovery-text">Found unsaved local edits from an earlier session.</span>
+        <div class="draft-recovery-actions">
+          <button type="button" id="restore-drafts-btn" class="button button-primary button-small">Restore drafts</button>
+          <button type="button" id="discard-saved-drafts-btn" class="button button-outline button-small">Discard saved</button>
+        </div>
+      </div>
       <section id="error-card" class="panel-card error-guidance-card" aria-labelledby="error-card-title" hidden></section>
       <div id="form-error-announcer" class="visually-hidden" aria-live="polite"></div>
 
@@ -173,7 +99,15 @@
               <span class="pill pill-edited" id="deck-drafts-pill" hidden></span>
               <span class="pill pill-error" id="deck-errors-pill" hidden></span>
             </div>
-            <span class="hint" id="deck-file-meta"></span>
+            <div class="toolbar-cross-links">
+              <span class="hint" id="deck-file-meta"></span>
+              <div class="cross-tool-row">
+                <button type="button" id="editor-open-inspector-btn" class="button button-outline button-small">Inspector</button>
+                <button type="button" id="editor-open-exporter-btn" class="button button-outline button-small">CSV</button>
+                <button type="button" id="editor-compare-diff-btn" class="button button-outline button-small">Compare in Diff</button>
+                <button type="button" id="open-shortcuts-btn" class="button button-outline button-small" title="Keyboard shortcuts" aria-label="Keyboard shortcuts">?</button>
+              </div>
+            </div>
           </div>
           <details id="editor-tech-details" class="tech-details tech-details-inline">
             <summary>Technical details</summary>
@@ -186,7 +120,7 @@
                 type="search"
                 id="search-input"
                 name="query"
-                placeholder="Word, phrase, or tag:grammar"
+                placeholder="Word, tag:grammar, -tag:done, is:leech"
                 autocomplete="off"
               />
             </div>
@@ -205,12 +139,27 @@
               </select>
             </div>
 
+            <div class="field">
+              <label for="sort-select">Sort by</label>
+              <select id="sort-select" name="sortBy">
+                <option value="default">Original order</option>
+                <option value="front-asc">Front (A → Z)</option>
+                <option value="front-desc">Front (Z → A)</option>
+                <option value="lapses-desc">Most lapses (Leeches)</option>
+                <option value="reps-desc">Most reviews</option>
+                <option value="edited-first">Edited first</option>
+              </select>
+            </div>
+
             <div class="toolbar-actions">
               <button type="submit" id="search-submit-btn" class="button button-primary button-small">
                 Search
               </button>
               <button type="button" id="open-bulk-replace-btn" class="button button-outline button-small">
                 Find &amp; Replace
+              </button>
+              <button type="button" id="open-bulk-tags-btn" class="button button-outline button-small">
+                Bulk Tags
               </button>
               <button type="button" id="reset-filters-btn" class="button button-outline button-small">
                 Reset
@@ -261,7 +210,11 @@
                 <h2 id="active-note-heading">Select a note</h2>
                 <p class="hint" id="active-note-subtitle"></p>
               </div>
-              <div class="note-panel-actions">
+              <div class="note-panel-actions note-mobile-sticky-bar">
+                <div class="note-nav-btns" role="group" aria-label="Navigate notes">
+                  <button type="button" id="prev-note-btn" class="button button-outline button-small" title="Previous note (Alt+Up)" disabled>Prev</button>
+                  <button type="button" id="next-note-btn" class="button button-outline button-small" title="Next note (Alt+Down)" disabled>Next</button>
+                </div>
                 <div class="mode-segmented" role="group" aria-label="Note view mode">
                   <button type="button" id="mode-edit-btn" class="mode-seg-btn" aria-pressed="true">Edit</button>
                   <button type="button" id="mode-preview-btn" class="mode-seg-btn" aria-pressed="false">Preview</button>
@@ -281,6 +234,22 @@
 
             <div id="note-detail-container" hidden>
               <div class="meta-badges" id="active-note-badges"></div>
+
+              <div id="note-tags-editor" class="tag-editor" aria-label="Note tags">
+                <span class="tag-editor-label">Tags</span>
+                <div id="note-tags-list" class="tag-chips-list"></div>
+                <div class="tag-input-row">
+                  <input
+                    type="text"
+                    id="note-tag-input"
+                    list="deck-tags-datalist"
+                    placeholder="Add tag (Enter)"
+                    autocomplete="off"
+                  />
+                  <button type="button" id="note-tag-add-btn" class="button button-outline button-small">Add</button>
+                </div>
+                <datalist id="deck-tags-datalist"></datalist>
+              </div>
 
               <div id="readonly-reason-box" class="notice-box readonly-guidance" hidden></div>
 
@@ -313,7 +282,10 @@
               Download original copy
             </button>
             <button type="button" id="undo-bulk-btn" class="button button-outline" hidden disabled>
-              Undo bulk replace
+              Undo
+            </button>
+            <button type="button" id="redo-btn" class="button button-outline" hidden disabled>
+              Redo
             </button>
             <button type="button" id="review-diffs-btn" class="button button-outline" disabled>
               Review diffs (0)
@@ -467,16 +439,78 @@
       </div>
     </dialog>
 
-    <footer class="site-footer">
-      <span>Anki Toolbox — client-side <code>.apkg</code> editor</span>
-      <nav class="footer-links" aria-label="Footer">
-        <a href="/">Overview</a>
-        <a href="/anki-deck-editor/" aria-current="page">Deck Editor</a>
-        <a href="/anki-deck-inspector/">Deck Inspector</a>
-        <a href="/anki-apkg-to-csv/">APKG to CSV</a>
-        <a href="/anki-deck-diff/">Deck Diff</a>
-      </nav>
-    </footer>
+    <dialog id="bulk-tags-dialog" closedby="any" aria-labelledby="bulk-tags-title">
+      <div class="dialog-header">
+        <h2 id="bulk-tags-title">Bulk Tag Editor</h2>
+        <button type="button" class="button button-outline button-small" id="bulk-tags-close">Close</button>
+      </div>
+      <div class="dialog-body">
+        <div class="bulk-form-grid">
+          <div class="field">
+            <label for="bulk-tag-action">Action</label>
+            <select id="bulk-tag-action">
+              <option value="add">Add tag</option>
+              <option value="remove">Remove tag</option>
+              <option value="rename">Rename tag</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bulk-tag-scope">Scope</label>
+            <select id="bulk-tag-scope">
+              <option value="filtered">Current filtered notes</option>
+              <option value="all">Entire deck</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="bulk-tag-input">Tag name</label>
+            <input type="text" id="bulk-tag-input" list="deck-tags-datalist" placeholder="e.g. grammar" autocomplete="off" />
+          </div>
+          <div class="field" id="bulk-tag-new-wrap" hidden>
+            <label for="bulk-tag-new-input">New tag name</label>
+            <input type="text" id="bulk-tag-new-input" placeholder="e.g. grammar::n5" autocomplete="off" />
+          </div>
+        </div>
+        <div class="panel-card-actions">
+          <button type="button" class="button button-outline button-small" id="bulk-tags-preview-btn">
+            Preview tag changes
+          </button>
+        </div>
+        <p class="hint" id="bulk-tags-summary"></p>
+        <p id="bulk-tags-error" class="notice-box" data-tone="error" hidden></p>
+        <div id="bulk-tags-samples" class="diff-review-list"></div>
+      </div>
+      <div class="dialog-footer">
+        <button type="button" class="button button-outline" id="bulk-tags-cancel">Cancel</button>
+        <button type="button" class="button button-primary" id="bulk-tags-apply-btn" disabled>Apply tag edits</button>
+      </div>
+    </dialog>
+
+    <dialog id="shortcuts-dialog" closedby="any" aria-labelledby="shortcuts-title">
+      <div class="dialog-header">
+        <h2 id="shortcuts-title">Keyboard shortcuts</h2>
+        <button type="button" class="button button-outline button-small" id="shortcuts-close">Close</button>
+      </div>
+      <div class="dialog-body">
+        <dl class="shortcuts-list">
+          <dt><kbd>/</kbd></dt>
+          <dd>Focus search box</dd>
+          <dt><kbd>Alt</kbd> + <kbd>↑</kbd> / <kbd>↓</kbd></dt>
+          <dd>Previous / next note</dd>
+          <dt><kbd>Alt</kbd> + <kbd>P</kbd></dt>
+          <dd>Toggle Edit / Preview mode</dd>
+          <dt><kbd>Cmd/Ctrl</kbd> + <kbd>S</kbd></dt>
+          <dd>Review pending diffs &amp; export</dd>
+          <dt><kbd>Cmd/Ctrl</kbd> + <kbd>Z</kbd></dt>
+          <dd>Undo last draft batch (outside text field)</dd>
+          <dt><kbd>Cmd/Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd></dt>
+          <dd>Redo draft batch</dd>
+          <dt><kbd>?</kbd></dt>
+          <dd>Show this shortcuts dialog</dd>
+        </dl>
+      </div>
+    </dialog>
+
+    <!-- @include:footer -->
 
     <script type="module" src="/src/editor/main.ts"></script>
   </body>

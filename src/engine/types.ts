@@ -67,6 +67,23 @@ export type SearchQuickFilter =
   | "media"
   | "duplicates";
 
+export type SearchSortBy =
+  | "default"
+  | "front-asc"
+  | "front-desc"
+  | "lapses-desc"
+  | "reps-desc"
+  | "edited-first";
+
+export type WorkerProgressStage =
+  | "reading-zip"
+  | "validating-db"
+  | "indexing-notes"
+  | "writing-db"
+  | "packaging"
+  | "comparing"
+  | "done";
+
 export interface MediaFileSizeItem {
   name: string;
   bytes: number;
@@ -181,6 +198,7 @@ export interface DeckDiffReport {
 
 export interface TableExportOptions {
   format: TableExportFormat;
+  query?: string;
   deckFilter?: string;
   notetypeFilter?: string;
   stripHtml: boolean;
@@ -189,6 +207,16 @@ export interface TableExportOptions {
   includeNotetype: boolean;
   includeStudyState: boolean;
   utf8Bom: boolean;
+  ankiImportHeaders?: boolean;
+  columnMode?: "positional" | "union";
+  selectedColumns?: string[];
+}
+
+export interface TablePreviewResult {
+  rowCount: number;
+  columnNames: string[];
+  allColumnNames: string[];
+  previewRows: string[][];
 }
 
 export interface TableExportResult {
@@ -197,6 +225,7 @@ export interface TableExportResult {
   mimeType: string;
   rowCount: number;
   columnNames: string[];
+  allColumnNames: string[];
   previewRows: string[][];
 }
 
@@ -224,6 +253,11 @@ export interface MediaRefSummary {
   missingNames: string[];
 }
 
+export interface TagCountItem {
+  name: string;
+  count: number;
+}
+
 export interface PackageInspection {
   format: PackageFormat;
   fileName: string;
@@ -241,12 +275,15 @@ export interface PackageInspection {
   mediaRefs: MediaRefSummary;
   missingMediaNames: string[];
   unusedMediaNames: string[];
+  unusedMediaTotalBytes: number;
+  hasDynamicTemplateScripts: boolean;
   largestMediaFiles: MediaFileSizeItem[];
   cardStates: CardStateBreakdown;
   duplicateGroups: DuplicateGroup[];
   duplicateNoteCount: number;
   editableNoteCount: number;
   readonlyNoteCount: number;
+  allTags: TagCountItem[];
 }
 
 export interface NoteListItem {
@@ -276,6 +313,7 @@ export interface NoteFieldDetail {
   hasMedia: boolean;
   mediaNames: string[];
   soundRefs: NoteSoundRef[];
+  imageRefs: NoteSoundRef[];
 }
 
 export interface NoteCardSummary {
@@ -313,6 +351,11 @@ export interface BatchNoteEdit {
   newValue: string;
 }
 
+export interface BatchTagEdit {
+  noteId: number;
+  tags: string[];
+}
+
 export interface FieldEditError {
   noteId: number;
   fieldIndex?: number;
@@ -332,10 +375,54 @@ export interface NoteDiffSummary {
   changed: boolean;
 }
 
+export interface TagDiffSummary {
+  noteId: number;
+  guid: string;
+  notetypeName: string;
+  deckName: string;
+  beforeTags: string[];
+  afterTags: string[];
+  added: string[];
+  removed: string[];
+  changed: boolean;
+}
+
 export interface BatchValidationResult {
   valid: boolean;
   fieldErrors: FieldEditError[];
   diffs: NoteDiffSummary[];
+  tagDiffs: TagDiffSummary[];
+}
+
+export interface BulkTagRequest {
+  action: "add" | "remove" | "rename";
+  tag: string;
+  newTag?: string;
+  scope: "filtered" | "all";
+  query?: string;
+  deckFilter?: string;
+  notetypeFilter?: string;
+  quickFilter?: SearchQuickFilter;
+  onlyNoteIds?: number[];
+  currentDrafts?: BatchNoteEdit[];
+  currentTagDrafts?: BatchTagEdit[];
+}
+
+export interface BulkTagPreviewResult {
+  valid: boolean;
+  error?: string;
+  matchedNotesCount: number;
+  proposedEdits: BatchTagEdit[];
+  sampleDiffs: TagDiffSummary[];
+}
+
+export interface PruneMediaResult {
+  bytes: Uint8Array;
+  fileName: string;
+  format: PackageFormat;
+  removedCount: number;
+  savedBytes: number;
+  remainingMediaCount: number;
 }
 
 export interface ExportResult {
@@ -345,6 +432,7 @@ export interface ExportResult {
   mode: "edit" | "noop";
   editedNoteCount: number;
   diffs: NoteDiffSummary[];
+  tagDiffs: TagDiffSummary[];
 }
 
 export type WorkerRequest =
@@ -360,8 +448,10 @@ export type WorkerRequest =
       deckFilter?: string;
       notetypeFilter?: string;
       quickFilter?: SearchQuickFilter;
+      sortBy?: SearchSortBy;
       onlyNoteIds?: number[];
       currentDrafts?: BatchNoteEdit[];
+      currentTagDrafts?: BatchTagEdit[];
       page: number;
       pageSize: number;
     }
@@ -379,11 +469,18 @@ export type WorkerRequest =
       type: "validate-batch";
       requestId: number;
       edits: BatchNoteEdit[];
+      tagEdits?: BatchTagEdit[];
     }
   | {
       type: "export-batch";
       requestId: number;
       edits: BatchNoteEdit[];
+      tagEdits?: BatchTagEdit[];
+    }
+  | {
+      type: "preview-table";
+      requestId: number;
+      options: TableExportOptions;
     }
   | {
       type: "export-table";
@@ -396,6 +493,16 @@ export type WorkerRequest =
       params: BulkReplaceRequest;
     }
   | {
+      type: "preview-bulk-tags";
+      requestId: number;
+      params: BulkTagRequest;
+    }
+  | {
+      type: "export-pruned-media";
+      requestId: number;
+      namesToRemove?: string[];
+    }
+  | {
       type: "diff-decks";
       requestId: number;
       fileA: File;
@@ -404,6 +511,13 @@ export type WorkerRequest =
     };
 
 export type WorkerResponse =
+  | {
+      type: "progress";
+      requestId: number;
+      stage: WorkerProgressStage;
+      percent: number;
+      message: string;
+    }
   | {
       type: "opened";
       requestId: number;
@@ -433,11 +547,17 @@ export type WorkerResponse =
       valid: boolean;
       fieldErrors: FieldEditError[];
       diffs: NoteDiffSummary[];
+      tagDiffs: TagDiffSummary[];
     }
   | {
       type: "exported";
       requestId: number;
       result: ExportResult;
+    }
+  | {
+      type: "table-preview";
+      requestId: number;
+      result: TablePreviewResult;
     }
   | {
       type: "table-exported";
@@ -448,6 +568,16 @@ export type WorkerResponse =
       type: "bulk-replace-preview";
       requestId: number;
       result: BulkReplacePreviewResult;
+    }
+  | {
+      type: "bulk-tags-preview";
+      requestId: number;
+      result: BulkTagPreviewResult;
+    }
+  | {
+      type: "pruned-media-exported";
+      requestId: number;
+      result: PruneMediaResult;
     }
   | {
       type: "decks-diffed";

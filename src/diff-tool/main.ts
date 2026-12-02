@@ -7,6 +7,7 @@ import type {
 } from "../engine/types.ts";
 import {
   consumeHandoffFromLocation,
+  consumePairHandoffFromLocation,
   loadSampleDeckFile,
 } from "../ui/deck-handoff.ts";
 import { renderDiffNodes } from "../ui/diff.ts";
@@ -19,6 +20,7 @@ import {
   setSelectedFileIndicator,
   setupResponsiveNav,
   triggerFileDownload,
+  updateProgressBar,
 } from "../ui/dom.ts";
 import { renderPackageErrorCard } from "../ui/guidance.ts";
 import { setupThemeToggle } from "../ui/theme.ts";
@@ -44,6 +46,7 @@ const swapBtn = document.getElementById("swap-decks-btn") as HTMLButtonElement;
 const trySampleDiffBtn = document.getElementById("try-sample-diff-btn") as HTMLButtonElement;
 const clearBtn = document.getElementById("clear-diff-btn") as HTMLButtonElement;
 const statusBanner = document.getElementById("status-banner") as HTMLParagraphElement;
+const progressBar = document.getElementById("progress-bar") as HTMLElement | null;
 
 const errorCard = document.getElementById("error-card") as HTMLElement;
 
@@ -87,6 +90,8 @@ let activeFilter: DiffFilterKind = "all";
 let visibleLimit = PAGE_BATCH;
 let busy = false;
 let diffSeq = 0;
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+const entryHaystackCache = new WeakMap<DeckDiffNoteEntry, string>();
 
 function setStatus(message: string, tone: "info" | "error" = "info"): void {
   statusBanner.textContent = message;
@@ -107,11 +112,16 @@ function updateControls(): void {
 
 function clearDiffState(message = ""): void {
   diffSeq++;
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
   client.terminate();
   fileA = null;
   fileB = null;
   currentReport = null;
   busy = false;
+  updateProgressBar(progressBar, null);
   diffSearchInput.value = "";
   setSelectedFileIndicator(fileInputA, fileNameA, fileCtaA, null, "Choose Deck A");
   setSelectedFileIndicator(fileInputB, fileNameB, fileCtaB, null, "Choose Deck B");
@@ -204,6 +214,7 @@ function buildEntryCard(entry: DeckDiffNoteEntry): HTMLElement {
   }
 
   const titleEl = document.createElement("strong");
+  titleEl.dir = "auto";
   titleEl.textContent = entry.previewTitle;
   titleWrap.append(kindBadge, titleEl);
 
@@ -253,6 +264,7 @@ function buildEntryCard(entry: DeckDiffNoteEntry): HTMLElement {
       beforeCap.textContent = `${fc.fieldName} (Before)`;
       const beforePre = document.createElement("pre");
       beforePre.className = "note-content is-monospace";
+      beforePre.dir = "auto";
       beforePre.append(beforeFrag);
       beforeCard.append(beforeCap, beforePre);
 
@@ -263,6 +275,7 @@ function buildEntryCard(entry: DeckDiffNoteEntry): HTMLElement {
       afterCap.textContent = `${fc.fieldName} (After)`;
       const afterPre = document.createElement("pre");
       afterPre.className = "note-content is-monospace";
+      afterPre.dir = "auto";
       afterPre.append(afterFrag);
       afterCard.append(afterCap, afterPre);
 
@@ -283,6 +296,7 @@ function buildEntryCard(entry: DeckDiffNoteEntry): HTMLElement {
       cap.textContent = f.name;
       const pre = document.createElement("pre");
       pre.className = "note-content";
+      pre.dir = "auto";
       pre.textContent = f.value;
       box.append(cap, pre);
       snapshotWrap.append(box);
@@ -293,23 +307,31 @@ function buildEntryCard(entry: DeckDiffNoteEntry): HTMLElement {
   return card;
 }
 
+function getEntryHaystack(entry: DeckDiffNoteEntry): string {
+  let hay = entryHaystackCache.get(entry);
+  if (hay === undefined) {
+    hay = [
+      entry.previewTitle,
+      entry.previewSubtitle,
+      entry.deckBefore ?? "",
+      entry.deckAfter ?? "",
+      entry.notetypeBefore ?? "",
+      entry.notetypeAfter ?? "",
+      ...entry.tagsAdded,
+      ...entry.tagsRemoved,
+      ...entry.fieldChanges.flatMap((fc) => [fc.fieldName, fc.beforeValue, fc.afterValue]),
+      ...(entry.fieldsSnapshot?.flatMap((f) => [f.name, f.value]) ?? []),
+    ]
+      .join("\n")
+      .toLowerCase();
+    entryHaystackCache.set(entry, hay);
+  }
+  return hay;
+}
+
 function entryMatchesQuery(entry: DeckDiffNoteEntry, query: string): boolean {
   if (!query) return true;
-  const hay = [
-    entry.previewTitle,
-    entry.previewSubtitle,
-    entry.deckBefore ?? "",
-    entry.deckAfter ?? "",
-    entry.notetypeBefore ?? "",
-    entry.notetypeAfter ?? "",
-    ...entry.tagsAdded,
-    ...entry.tagsRemoved,
-    ...entry.fieldChanges.flatMap((fc) => [fc.fieldName, fc.beforeValue, fc.afterValue]),
-    ...(entry.fieldsSnapshot?.flatMap((f) => [f.name, f.value]) ?? []),
-  ]
-    .join("\n")
-    .toLowerCase();
-  return hay.includes(query);
+  return getEntryHaystack(entry).includes(query);
 }
 
 function renderEntries(): void {
@@ -474,20 +496,30 @@ async function runComparison(): Promise<void> {
   const seq = ++diffSeq;
   busy = true;
   errorCard.hidden = true;
+  updateProgressBar(progressBar, 5);
   updateControls();
   setStatus(`Comparing "${fileA.name}" and "${fileB.name}" locally…`, "info");
 
   try {
     const mode = (matchModeSelect.value as DeckDiffMatchMode) || "guid";
-    const report = await client.diffDecks(fileA, fileB, mode);
+    const report = await client.diffDecks(fileA, fileB, mode, (ev) => {
+      if (seq === diffSeq) {
+        updateProgressBar(progressBar, ev.percent);
+      }
+    });
     if (seq !== diffSeq) return;
     renderReport(report);
     const total =
-      report.addedCount + report.removedCount + report.modifiedCount + report.tagsOnlyCount;
+      report.addedCount +
+      report.removedCount +
+      report.modifiedCount +
+      report.tagsOnlyCount +
+      report.movedCount;
+    const movedNote = report.movedCount > 0 ? `, moved ${report.movedCount}` : "";
     setStatus(
       total === 0
         ? "No differences found between these two packages."
-        : `Found ${formatCount(total, "note change")} (+${report.addedCount}, -${report.removedCount}, ~${report.modifiedCount + report.tagsOnlyCount}).`,
+        : `Found ${formatCount(total, "note change")} (+${report.addedCount}, -${report.removedCount}, ~${report.modifiedCount + report.tagsOnlyCount}${movedNote}).`,
       "info"
     );
   } catch (err) {
@@ -504,6 +536,7 @@ async function runComparison(): Promise<void> {
     );
   } finally {
     if (seq === diffSeq) {
+      updateProgressBar(progressBar, null);
       busy = false;
       updateControls();
     }
@@ -632,8 +665,12 @@ diffFilterChips.addEventListener("click", (event) => {
 });
 
 diffSearchInput.addEventListener("input", () => {
-  visibleLimit = PAGE_BATCH;
-  renderEntries();
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    visibleLimit = PAGE_BATCH;
+    renderEntries();
+  }, 150);
 });
 
 loadMoreBtn.addEventListener("click", () => {
@@ -657,8 +694,19 @@ downloadJsonBtn.addEventListener("click", () => {
 
 updateControls();
 
-void consumeHandoffFromLocation().then((file) => {
-  if (file) {
-    assignDeckFile("a", file);
+void consumePairHandoffFromLocation().then((pair) => {
+  if (pair) {
+    fileA = pair.fileA;
+    fileB = pair.fileB;
+    setSelectedFileIndicator(fileInputA, fileNameA, fileCtaA, fileA, "Choose Deck A");
+    setSelectedFileIndicator(fileInputB, fileNameB, fileCtaB, fileB, "Choose Deck B");
+    updateControls();
+    void runComparison();
+    return;
   }
+  void consumeHandoffFromLocation().then((file) => {
+    if (file) {
+      assignDeckFile("a", file);
+    }
+  });
 });

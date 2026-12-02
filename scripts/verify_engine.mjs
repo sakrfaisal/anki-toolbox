@@ -13,12 +13,21 @@ import { compareDeckSnapshots, formatDiffJson, formatDiffMarkdown } from "../src
 import {
   ApkgSession,
   decompressZstdBounded,
+  validateAndNormalizeTags,
   zstdRawFrame,
 } from "../src/engine/apkg-engine.ts";
 import { formatClozeCardText, parseClozeField, validateClozeEdit } from "../src/engine/cloze.ts";
 import { PACKAGE_LIMITS } from "../src/engine/limits.ts";
 import { classifyNotetype, parseTemplateAst } from "../src/engine/notetypes.ts";
+import { decodeMediaEntries, encodeMediaEntries } from "../src/engine/protobuf.ts";
 import { BatchEditError, EngineError } from "../src/engine/types.ts";
+import {
+  computeCrc32,
+  extractZipEntry,
+  indexZipArchive,
+  patchZipArchive,
+} from "../src/engine/zip-index.ts";
+import { decompressZstdToBytes } from "../src/engine/zstd.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const fixturesDir = path.join(root, "fixtures");
@@ -745,6 +754,183 @@ assert.throws(
     assert.ok(mA && mB);
     assert.notEqual(mA.bytes.buffer, mB.bytes.buffer);
     assert.equal(sha256(mA.bytes), sha256(mB.bytes));
+  }
+
+  // zip-index unit tests: indexZipArchive, extractZipEntry, patchZipArchive (with renames/removals)
+  {
+    const sampleArchive = zipSync({
+      meta: [new Uint8Array([8, 3]), { level: 0 }],
+      media: [new Uint8Array([123, 125]), { level: 6 }],
+      "0": [new Uint8Array([1, 2, 3, 4]), { level: 0 }],
+      "1": [new Uint8Array([5, 6, 7, 8, 9]), { level: 6 }],
+    });
+    const idx = indexZipArchive(sampleArchive);
+    assert.deepEqual(idx.order, ["0", "1", "meta", "media"]);
+    const entry1 = extractZipEntry(sampleArchive, idx.entries.get("1"));
+    assert.deepEqual(Array.from(entry1), [5, 6, 7, 8, 9]);
+    assert.equal(computeCrc32(entry1), idx.entries.get("1").crc32);
+
+    const patched = patchZipArchive(
+      sampleArchive,
+      idx,
+      new Map([["media", { data: new TextEncoder().encode('{"0":"kept.png"}'), level: 6 }]]),
+      new Set(["0"]),
+      new Map([["1", "0"]])
+    );
+    const patchedIdx = indexZipArchive(patched);
+    assert.deepEqual(patchedIdx.order, ["0", "meta", "media"]);
+    assert.deepEqual(
+      Array.from(extractZipEntry(patched, patchedIdx.entries.get("0"))),
+      [5, 6, 7, 8, 9]
+    );
+    assert.equal(
+      new TextDecoder().decode(extractZipEntry(patched, patchedIdx.entries.get("media"))),
+      '{"0":"kept.png"}'
+    );
+
+    assert.throws(
+      () => indexZipArchive(new Uint8Array([1, 2, 3, 4])),
+      (err) => err instanceof EngineError && err.code === "NOT_A_ZIP"
+    );
+  }
+
+  // Tag validation, individual/bulk tag edits, and draft-aware tag search
+  {
+    assert.equal(validateAndNormalizeTags(["alpha", "Alpha", "beta"]).tags.length, 2);
+    assert.equal(validateAndNormalizeTags(["bad tag"]).valid, false);
+
+    const tagInvalid = dupSession.validateBatch([], [{ noteId: n1.noteId, tags: ["has space"] }]);
+    assert.equal(tagInvalid.valid, false);
+
+    const bulkAdd = dupSession.previewBulkTags({
+      action: "add",
+      tag: "phase3-tag",
+      scope: "filtered",
+      onlyNoteIds: [n1.noteId],
+    });
+    assert.equal(bulkAdd.valid, true);
+    assert.equal(bulkAdd.matchedNotesCount, 1);
+
+    const tagSearch = dupSession.search({
+      query: "tag:phase3-tag",
+      currentTagDrafts: bulkAdd.proposedEdits,
+      page: 0,
+      pageSize: 10,
+    });
+    assert.equal(tagSearch.totalMatches, 1);
+    assert.ok(tagSearch.items[0].tags.includes("phase3-tag"));
+
+    const tagExported = await dupSession.exportBatch([], bulkAdd.proposedEdits);
+    assert.equal(tagExported.mode, "edit");
+    assert.equal(tagExported.tagDiffs.filter((t) => t.changed).length, 1);
+    const reopenedTagged = ApkgSession.open(tagExported.bytes, tagExported.fileName, SQL);
+    assert.ok(reopenedTagged.getNote(n1.noteId).tags.includes("phase3-tag"));
+    assert.ok(reopenedTagged.inspect().allTags.some((t) => t.name === "phase3-tag"));
+
+    const bulkRename = reopenedTagged.previewBulkTags({
+      action: "rename",
+      tag: "phase3-tag",
+      newTag: "phase3-renamed",
+      scope: "all",
+    });
+    assert.equal(bulkRename.valid, true);
+    assert.equal(bulkRename.matchedNotesCount, 1);
+    assert.ok(bulkRename.proposedEdits[0].tags.includes("phase3-renamed"));
+  }
+
+  // Protobuf MediaEntries round-trip + Prune Unused Media across anki21b & anki21
+  {
+    const protoSample = [
+      { name: "keep.png", size: 42, sha1: new Uint8Array([1, 2, 3, 4]) },
+      { name: "unused.mp3", size: 99, sha1: new Uint8Array([5, 6, 7, 8]) },
+    ];
+    const encoded = encodeMediaEntries(protoSample);
+    const decoded = decodeMediaEntries(encoded);
+    assert.equal(decoded.length, 2);
+    assert.equal(decoded[0].name, "keep.png");
+    assert.equal(decoded[0].size, 42);
+    assert.deepEqual(Array.from(decoded[0].sha1), [1, 2, 3, 4]);
+
+    for (const [fixtureName, expectedFmt] of [
+      ["modern-fsrs.apkg", "anki21b"],
+      ["legacy-v11.apkg", "anki21"],
+      ["legacy-anki2.apkg", "anki2"],
+    ]) {
+      const orig = readFixture(fixtureName);
+      const origEntries = unzipSync(orig);
+      const extraPayload = new TextEncoder().encode("orphan-unused-media-bytes");
+      if (expectedFmt === "anki21b") {
+        const idxBytes = decompressZstdToBytes(
+          origEntries.media,
+          PACKAGE_LIMITS.maxMediaIndexBytes,
+          "media"
+        );
+        const list = decodeMediaEntries(idxBytes);
+        const nextIdx = String(list.length);
+        list.push({ name: "orphan-unused.bin", size: extraPayload.byteLength });
+        origEntries.media = zstdRawFrame(encodeMediaEntries(list));
+        origEntries[nextIdx] = zstdRawFrame(extraPayload);
+      } else {
+        const map = JSON.parse(new TextDecoder().decode(origEntries.media));
+        const nextIdx = String(Object.keys(map).length);
+        map[nextIdx] = "orphan-unused.bin";
+        origEntries.media = new TextEncoder().encode(JSON.stringify(map));
+        origEntries[nextIdx] = extraPayload;
+      }
+      const bloated = zipSync(origEntries);
+      const bloatedSession = ApkgSession.open(bloated, `bloated-${fixtureName}`, SQL);
+      assert.deepEqual(bloatedSession.inspect().unusedMediaNames, ["orphan-unused.bin"]);
+      assert.ok(bloatedSession.inspect().unusedMediaTotalBytes > 0);
+
+      const pruned = await bloatedSession.exportPrunedMedia();
+      assert.equal(pruned.removedCount, 1);
+      assert.ok(pruned.savedBytes >= extraPayload.byteLength);
+      const reopenedPruned = ApkgSession.open(pruned.bytes, pruned.fileName, SQL);
+      assert.deepEqual(reopenedPruned.inspect().unusedMediaNames, []);
+      assert.equal(reopenedPruned.inspect().mediaFileCount, 2);
+      assert.equal(reopenedPruned.getMedia("orphan-unused.bin"), null);
+    }
+  }
+
+  // Advanced search (-tag:, is:review, is:new) + sortBy + table preview/Anki headers/union columns
+  {
+    const negRes = dupSession.search({ query: "-tag:m1-cloze-standard", page: 0, pageSize: 100 });
+    assert.ok(negRes.totalMatches < dupSession.inspect().noteCount);
+
+    const revRes = dupSession.search({ query: "is:review", page: 0, pageSize: 50 });
+    assert.ok(revRes.items.every((i) => i.hasReviewedCard));
+
+    const sortedFrontAsc = dupSession.search({ sortBy: "front-asc", page: 0, pageSize: 50 });
+    const sortedFrontDesc = dupSession.search({ sortBy: "front-desc", page: 0, pageSize: 50 });
+    assert.equal(sortedFrontAsc.totalMatches, sortedFrontDesc.totalMatches);
+
+    const tblPreview = dupSession.previewTable({
+      format: "csv",
+      stripHtml: true,
+      includeTags: true,
+      includeDeck: true,
+      includeNotetype: true,
+      includeStudyState: false,
+      utf8Bom: true,
+      columnMode: "union",
+    });
+    assert.ok(tblPreview.previewRows.length <= 10);
+    assert.ok(tblPreview.allColumnNames.includes("Tags"));
+
+    const ankiCsv = dupSession.exportTable({
+      format: "tsv",
+      stripHtml: false,
+      includeTags: true,
+      includeDeck: true,
+      includeNotetype: false,
+      includeStudyState: false,
+      utf8Bom: false,
+      columnMode: "union",
+      ankiImportHeaders: true,
+      selectedColumns: ["Front", "Back", "Tags"],
+    });
+    const tsvText = new TextDecoder().decode(ankiCsv.bytes);
+    assert.ok(tsvText.startsWith("#separator:tab\n#html:true\n#tags column:3\n"));
   }
 }
 

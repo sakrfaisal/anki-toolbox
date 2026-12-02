@@ -9,6 +9,7 @@ import {
   setSelectedFileIndicator,
   setupResponsiveNav,
   setupWindowDropTarget,
+  updateProgressBar,
 } from "./ui/dom.ts";
 import {
   renderPackageErrorCard,
@@ -32,6 +33,7 @@ const filePickerCta = document.getElementById("hub-file-picker-cta") as HTMLSpan
 const sampleBtn = document.getElementById("hub-sample-btn") as HTMLButtonElement | null;
 const clearBtn = document.getElementById("hub-clear-btn") as HTMLButtonElement | null;
 const statusEl = document.getElementById("hub-status") as HTMLParagraphElement | null;
+const progressBarEl = document.getElementById("hub-progress-bar") as HTMLElement | null;
 const errorBox = document.getElementById("hub-error-box") as HTMLElement | null;
 const quickSummary = document.getElementById("hub-quick-summary") as HTMLDivElement | null;
 
@@ -187,6 +189,7 @@ function clearQuickHub(message = ""): void {
   openSeq++;
   client.terminate();
   currentFile = null;
+  updateProgressBar(progressBarEl, null);
   setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, null);
   if (errorBox) {
     errorBox.hidden = true;
@@ -217,10 +220,15 @@ async function inspectQuickFile(file: File): Promise<void> {
   if (errorBox) errorBox.hidden = true;
   if (quickSummary) quickSummary.hidden = true;
   setBusy(true);
+  updateProgressBar(progressBarEl, 5);
   setStatus(`Inspecting "${file.name}" (${formatBytes(file.size)}) locally…`, "info");
 
   try {
-    const info = await client.open(file);
+    const info = await client.open(file, (ev) => {
+      if (seq === openSeq) {
+        updateProgressBar(progressBarEl, ev.percent);
+      }
+    });
     if (seq !== openSeq) return;
     currentFile = file;
     setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, file);
@@ -244,6 +252,7 @@ async function inspectQuickFile(file: File): Promise<void> {
     );
   } finally {
     if (seq === openSeq) {
+      updateProgressBar(progressBarEl, null);
       setBusy(false);
     }
   }

@@ -1,7 +1,8 @@
-import { unzipSync, zipSync } from "fflate";
+import { zipSync } from "fflate";
 import { Collection, AnkipackError } from "ankipack";
 import type { SqlJsStatic } from "sql.js";
 import {
+  extractFieldImageRefs,
   extractFieldMediaRefs,
   extractFieldSoundRefs,
   fieldChecksum,
@@ -20,14 +21,22 @@ import {
   type NotetypeClassification,
   type NotetypeTemplateInfo,
 } from "./notetypes.ts";
-import { decodeMediaEntries, decodePackageMetaVersion } from "./protobuf.ts";
+import {
+  decodeMediaEntries,
+  decodePackageMetaVersion,
+  encodeMediaEntries,
+  type DecodedMediaEntry,
+} from "./protobuf.ts";
 import {
   BatchEditError,
   EngineError,
   type BatchNoteEdit,
+  type BatchTagEdit,
   type BatchValidationResult,
   type BulkReplacePreviewResult,
   type BulkReplaceRequest,
+  type BulkTagPreviewResult,
+  type BulkTagRequest,
   type CardStateBreakdown,
   type DeckSummary,
   type DuplicateGroup,
@@ -46,12 +55,26 @@ import {
   type NotetypeSummary,
   type PackageFormat,
   type PackageInspection,
+  type PruneMediaResult,
   type SearchQuickFilter,
+  type SearchSortBy,
   type TableExportFormat,
   type TableExportOptions,
   type TableExportResult,
+  type TablePreviewResult,
+  type TagCountItem,
+  type TagDiffSummary,
+  type WorkerProgressStage,
 } from "./types.ts";
 import {
+  extractZipEntry,
+  indexZipArchive,
+  patchZipArchive,
+  type IndexedZipArchive,
+  type ZipPatchReplacement,
+} from "./zip-index.ts";
+import {
+  checkZstdFrame,
   decompressZstdBounded,
   decompressZstdToBytes,
   zstdRawFrame,
@@ -64,8 +87,10 @@ type ArchiveEntries = Record<string, Uint8Array>;
 
 interface MediaZipEntry {
   zipKey: string;
+  originalName: string;
   isZstd: boolean;
   byteLength: number;
+  protoEntry?: DecodedMediaEntry;
 }
 
 interface InternalNoteRecord {
@@ -75,6 +100,7 @@ interface InternalNoteRecord {
   mod: number;
   usn: number;
   tags: string[];
+  rawTags: string;
   fields: string[];
   rawFlds: string;
   deckName: string;
@@ -89,6 +115,8 @@ interface InternalNoteRecord {
   templates: NotetypeTemplateInfo[];
   cards: NoteCardSummary[];
   cardOrds: number[];
+  totalReps: number;
+  totalLapses: number;
   hasReviewedCard: boolean;
   hasMedia: boolean;
   isDuplicate: boolean;
@@ -97,8 +125,16 @@ interface InternalNoteRecord {
   searchCorpus: string;
 }
 
+export type ProgressCallback = (
+  stage: WorkerProgressStage,
+  percent: number,
+  message: string
+) => void;
+
 export interface OpenSessionOptions {
   retainSourceBytes?: boolean;
+  ownSourceBytes?: boolean;
+  onProgress?: ProgressCallback;
 }
 
 export interface SearchParams {
@@ -106,8 +142,10 @@ export interface SearchParams {
   deckFilter?: string;
   notetypeFilter?: string;
   quickFilter?: SearchQuickFilter;
+  sortBy?: SearchSortBy;
   onlyNoteIds?: readonly number[];
   currentDrafts?: readonly BatchNoteEdit[];
+  currentTagDrafts?: readonly BatchTagEdit[];
   page?: number;
   pageSize?: number;
 }
@@ -129,18 +167,98 @@ function buildDraftMap(
   return draftMap;
 }
 
+function buildTagDraftMap(
+  tagEdits?: readonly BatchTagEdit[]
+): Map<number, string[]> {
+  const map = new Map<number, string[]>();
+  if (!tagEdits || tagEdits.length === 0) return map;
+  for (const edit of tagEdits) {
+    map.set(edit.noteId, edit.tags);
+  }
+  return map;
+}
+
+export function validateAndNormalizeTags(
+  rawTags: readonly string[]
+): { valid: true; tags: string[] } | { valid: false; error: string } {
+  const seenLower = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of rawTags) {
+    if (typeof raw !== "string") {
+      return { valid: false, error: "Each tag must be a string." };
+    }
+    const tag = raw.trim();
+    if (!tag) continue;
+    if (/\s/.test(tag)) {
+      return { valid: false, error: `Tag "${tag}" cannot contain spaces.` };
+    }
+    if (tag.includes("\0") || tag.includes("\x1f")) {
+      return { valid: false, error: `Tag "${tag}" contains an invalid control character.` };
+    }
+    if (tag.length > 256) {
+      return { valid: false, error: `Tag "${tag.slice(0, 24)}…" exceeds 256 characters.` };
+    }
+    for (let i = 0; i < tag.length; i++) {
+      const code = tag.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = tag.charCodeAt(i + 1);
+        if (!(next >= 0xdc00 && next <= 0xdfff)) {
+          return { valid: false, error: "Tag contains an invalid Unicode surrogate." };
+        }
+        i++;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return { valid: false, error: "Tag contains an invalid Unicode surrogate." };
+      }
+    }
+    const lower = tag.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      normalized.push(tag);
+    }
+  }
+  return { valid: true, tags: normalized };
+}
+
+function formatAnkiTagsColumn(tags: readonly string[]): string {
+  return tags.length === 0 ? "" : ` ${tags.join(" ")} `;
+}
+
+function buildSearchCorpus(
+  fields: readonly string[],
+  strippedFields: readonly string[],
+  tags: readonly string[],
+  notetypeName: string,
+  deckName: string
+): string {
+  const parts: string[] = [...strippedFields];
+  for (let i = 0; i < fields.length; i++) {
+    if (fields[i] !== strippedFields[i]) {
+      parts.push(fields[i]);
+    }
+  }
+  if (tags.length > 0) parts.push(tags.join(" "));
+  parts.push(notetypeName, deckName);
+  return parts.join("\n").toLowerCase();
+}
+
 function getEffectiveNoteView(
   note: InternalNoteRecord,
-  draftFields?: ReadonlyMap<number, string>
-): { previewFront: string; previewBackOrText: string; searchCorpus: string } {
-  if (!draftFields || draftFields.size === 0) {
+  draftFields?: ReadonlyMap<number, string>,
+  draftTags?: readonly string[]
+): { previewFront: string; previewBackOrText: string; searchCorpus: string; tags: string[] } {
+  const effectiveTags = draftTags ? [...draftTags] : note.tags;
+  if ((!draftFields || draftFields.size === 0) && !draftTags) {
     return {
       previewFront: note.previewFront,
       previewBackOrText: note.previewBackOrText,
       searchCorpus: note.searchCorpus,
+      tags: note.tags,
     };
   }
-  const fields = note.fields.map((val, idx) => draftFields.get(idx) ?? val);
+  const fields =
+    draftFields && draftFields.size > 0
+      ? note.fields.map((val, idx) => draftFields.get(idx) ?? val)
+      : note.fields;
   const strippedFields = fields.map((f) =>
     stripHtmlPreservingMediaFilenames(f).replace(/\s+/g, " ").trim()
   );
@@ -149,16 +267,14 @@ function getEffectiveNoteView(
     note.eligibility === "cloze"
       ? strippedFields[1] || fields[0] || ""
       : strippedFields[1] || fields[1] || strippedFields[0] || "";
-  const searchCorpus = [
-    ...fields,
-    ...strippedFields,
-    note.tags.join(" "),
+  const searchCorpus = buildSearchCorpus(
+    fields,
+    strippedFields,
+    effectiveTags,
     note.notetypeName,
-    note.deckName,
-  ]
-    .join("\n")
-    .toLowerCase();
-  return { previewFront, previewBackOrText, searchCorpus };
+    note.deckName
+  );
+  return { previewFront, previewBackOrText, searchCorpus, tags: effectiveTags };
 }
 
 export interface SearchResult {
@@ -202,7 +318,7 @@ function inspectMediaReferences(
   };
 }
 
-function readApkgEntries(bytes: Uint8Array, fileName: string): ArchiveEntries {
+function readApkgZipIndex(bytes: Uint8Array, fileName: string): IndexedZipArchive {
   const baseName = fileName.split(/[/\\]/).pop() ?? fileName;
   if (/\.colpkg$/i.test(baseName) || /^collection\.apkg$/i.test(baseName)) {
     throw new EngineError(
@@ -218,67 +334,20 @@ function readApkgEntries(bytes: Uint8Array, fileName: string): ArchiveEntries {
     );
   }
 
-  const names = new Set<string>();
-  let declaredExpandedBytes = 0;
-  let entries: ArchiveEntries;
-
-  try {
-    entries = unzipSync(bytes, {
-      filter(file) {
-        if (!/^(?:meta|media|collection\.anki(?:2|21|21b)|\d+)$/.test(file.name)) {
-          throw new EngineError(
-            "CORRUPT_PACKAGE",
-            "Archive has an entry outside the supported Anki layout."
-          );
-        }
-        if (names.has(file.name)) {
-          throw new EngineError("CORRUPT_PACKAGE", "Archive contains duplicate entry names.");
-        }
-        names.add(file.name);
-        if (names.size > PACKAGE_LIMITS.maxZipEntries) {
-          throw new EngineError(
-            "TOO_MANY_ENTRIES",
-            `Archive exceeds the ${PACKAGE_LIMITS.maxZipEntries} entry limit.`
-          );
-        }
-        if (typeof file.originalSize === "number" && file.originalSize >= 0) {
-          declaredExpandedBytes += file.originalSize;
-          if (declaredExpandedBytes > PACKAGE_LIMITS.maxExpandedBytes) {
-            throw new EngineError(
-              "EXPANDED_TOO_LARGE",
-              `Archive expanded size exceeds the ${PACKAGE_LIMITS.maxExpandedBytes / (1024 * 1024)} MiB limit.`
-            );
-          }
-        }
-        return true;
-      },
-    });
-  } catch (err) {
-    if (err instanceof EngineError) throw err;
-    throw new EngineError("NOT_A_ZIP", "File is not a valid .apkg ZIP archive.", {
-      cause: err,
-    });
-  }
-
-  let actualExpandedBytes = 0;
-  for (const data of Object.values(entries)) {
-    actualExpandedBytes += data.byteLength;
-    if (actualExpandedBytes > PACKAGE_LIMITS.maxExpandedBytes) {
-      throw new EngineError(
-        "EXPANDED_TOO_LARGE",
-        `Archive expanded size exceeds the ${PACKAGE_LIMITS.maxExpandedBytes / (1024 * 1024)} MiB limit.`
-      );
-    }
-  }
-
-  return entries;
+  return indexZipArchive(bytes);
 }
 
-function collectionMember(entries: ArchiveEntries): CollectionMember {
-  const meta = entries.meta;
-  const version = meta
-    ? decodePackageMetaVersion(meta)
-    : entries["collection.anki21"]
+function collectionMemberFromIndex(
+  zipIndex: IndexedZipArchive,
+  bytes: Uint8Array
+): { member: CollectionMember; metaBytes?: Uint8Array } {
+  const metaEntry = zipIndex.entries.get("meta");
+  const metaBytes = metaEntry
+    ? extractZipEntry(bytes, metaEntry, PACKAGE_LIMITS.maxMediaIndexBytes)
+    : undefined;
+  const version = metaBytes
+    ? decodePackageMetaVersion(metaBytes)
+    : zipIndex.entries.has("collection.anki21")
       ? 2
       : 1;
   const members = ["collection.anki2", "collection.anki21", "collection.anki21b"] as const;
@@ -286,16 +355,16 @@ function collectionMember(entries: ArchiveEntries): CollectionMember {
     throw new EngineError("UNSUPPORTED_SCHEMA", "Unsupported or damaged APKG metadata.");
   }
   const member = members[version - 1];
-  if (!entries[member]) {
+  if (!zipIndex.entries.has(member)) {
     throw new EngineError("CORRUPT_PACKAGE", `The package is missing ${member}.`);
   }
   if (
-    (version !== 3 && entries["collection.anki21b"]) ||
-    (version !== 2 && entries["collection.anki21"])
+    (version !== 3 && zipIndex.entries.has("collection.anki21b")) ||
+    (version !== 2 && zipIndex.entries.has("collection.anki21"))
   ) {
     throw new EngineError("CORRUPT_PACKAGE", "Conflicting collection databases in this package.");
   }
-  return member;
+  return { member, metaBytes };
 }
 
 function memberToFormat(member: CollectionMember): PackageFormat {
@@ -304,26 +373,33 @@ function memberToFormat(member: CollectionMember): PackageFormat {
   return "anki2";
 }
 
-function checkModernEntriesAndExtractMediaNames(
-  entries: ArchiveEntries,
+function checkModernEntriesFromIndex(
+  zipIndex: IndexedZipArchive,
+  bytes: Uint8Array,
+  collectionEntryBytes: Uint8Array,
   mediaKeys: string[]
 ): {
   rawSqliteBytes: Uint8Array;
   mediaNames: string[];
   mediaIndexMap: Map<string, MediaZipEntry>;
 } {
-  const mediaIndex = entries.media;
-  if (!mediaIndex?.byteLength) {
+  const mediaIndexZipEntry = zipIndex.entries.get("media");
+  if (!mediaIndexZipEntry || mediaIndexZipEntry.uncompressedSize === 0) {
     throw new EngineError("CORRUPT_PACKAGE", "Missing required modern media index.");
   }
 
   const rawSqliteBytes = decompressZstdToBytes(
-    entries["collection.anki21b"],
+    collectionEntryBytes,
     PACKAGE_LIMITS.maxCollectionBytes,
     "collection.anki21b"
   );
+  const mediaIndexRaw = extractZipEntry(
+    bytes,
+    mediaIndexZipEntry,
+    PACKAGE_LIMITS.maxMediaIndexBytes
+  );
   const mediaIndexBytes = decompressZstdToBytes(
-    mediaIndex,
+    mediaIndexRaw,
     PACKAGE_LIMITS.maxMediaIndexBytes,
     "media index"
   );
@@ -346,11 +422,26 @@ function checkModernEntriesAndExtractMediaNames(
       throw new EngineError("CORRUPT_PACKAGE", "Archive media entries do not match their index.");
     }
     usedKeys.add(zipKey);
-    const uncompressedLen = decompressZstdBounded(
-      entries[zipKey],
+    const zipEntry = zipIndex.entries.get(zipKey)!;
+    const raw =
+      zipEntry.compressionMethod === 0
+        ? bytes.subarray(zipEntry.dataOffset, zipEntry.dataOffset + zipEntry.compressedSize)
+        : extractZipEntry(bytes, zipEntry, PACKAGE_LIMITS.maxMediaFileBytes);
+
+    const declaredSize = checkZstdFrame(
+      raw,
       PACKAGE_LIMITS.maxMediaFileBytes,
       `media entry ${zipKey}`
     );
+    const uncompressedLen =
+      declaredSize !== undefined
+        ? declaredSize
+        : decompressZstdBounded(
+            raw,
+            PACKAGE_LIMITS.maxMediaFileBytes,
+            `media entry ${zipKey}`
+          );
+
     totalInnerBytes += uncompressedLen;
     if (totalInnerBytes > PACKAGE_LIMITS.maxExpandedBytes) {
       throw new EngineError(
@@ -361,37 +452,48 @@ function checkModernEntriesAndExtractMediaNames(
     mediaNames.push(entry.name);
     mediaIndexMap.set(entry.name.normalize("NFC"), {
       zipKey,
+      originalName: entry.name,
       isZstd: true,
       byteLength: uncompressedLen,
+      protoEntry: entry,
     });
   }
 
   return { rawSqliteBytes, mediaNames, mediaIndexMap };
 }
 
-function checkLegacyEntriesAndExtractMediaNames(
-  entries: ArchiveEntries,
+function checkLegacyEntriesFromIndex(
+  zipIndex: IndexedZipArchive,
+  bytes: Uint8Array,
   member: CollectionMember,
   mediaKeys: string[]
 ): {
   mediaNames: string[];
   mediaIndexMap: Map<string, MediaZipEntry>;
 } {
+  const memberEntry = zipIndex.entries.get(member)!;
+  const mediaZipEntry = zipIndex.entries.get("media");
   if (
-    entries[member].length > PACKAGE_LIMITS.maxCollectionBytes ||
-    (entries.media?.length ?? 0) > PACKAGE_LIMITS.maxMediaIndexBytes ||
-    mediaKeys.some((key) => entries[key].length > PACKAGE_LIMITS.maxMediaFileBytes)
+    memberEntry.uncompressedSize > PACKAGE_LIMITS.maxCollectionBytes ||
+    (mediaZipEntry?.uncompressedSize ?? 0) > PACKAGE_LIMITS.maxMediaIndexBytes ||
+    mediaKeys.some(
+      (key) => (zipIndex.entries.get(key)?.uncompressedSize ?? 0) > PACKAGE_LIMITS.maxMediaFileBytes
+    )
   ) {
     throw new EngineError(
       "EXPANDED_TOO_LARGE",
       "A legacy collection or media entry exceeds its size limit."
     );
   }
+
   let index: unknown;
   try {
-    const bytes = entries.media;
-    index = bytes?.length
-      ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+    const mediaRaw =
+      mediaZipEntry && mediaZipEntry.uncompressedSize > 0
+        ? extractZipEntry(bytes, mediaZipEntry, PACKAGE_LIMITS.maxMediaIndexBytes)
+        : null;
+    index = mediaRaw?.length
+      ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(mediaRaw))
       : {};
   } catch (cause) {
     throw new EngineError("CORRUPT_PACKAGE", "The legacy media index is damaged.", { cause });
@@ -416,8 +518,9 @@ function checkLegacyEntriesAndExtractMediaNames(
     filenames.add(filename);
     mediaIndexMap.set(filename.normalize("NFC"), {
       zipKey: key,
+      originalName: filename,
       isZstd: false,
-      byteLength: entries[key].byteLength,
+      byteLength: zipIndex.entries.get(key)!.uncompressedSize,
     });
   }
   if (indexedFiles.length !== available.size || filenames.size !== available.size) {
@@ -484,6 +587,7 @@ export class ApkgSession {
   readonly fileName: string;
   readonly fileSizeBytes: number;
   private readonly sourceBytes: Uint8Array;
+  private readonly zipIndex: IndexedZipArchive;
   private readonly SQL: SqlJsStatic;
   private readonly member: CollectionMember;
   private readonly format: PackageFormat;
@@ -500,6 +604,7 @@ export class ApkgSession {
     fileName: string,
     fileSizeBytes: number,
     sourceBytes: Uint8Array,
+    zipIndex: IndexedZipArchive,
     SQL: SqlJsStatic,
     member: CollectionMember,
     format: PackageFormat,
@@ -510,6 +615,7 @@ export class ApkgSession {
     this.fileName = fileName;
     this.fileSizeBytes = fileSizeBytes;
     this.sourceBytes = sourceBytes;
+    this.zipIndex = zipIndex;
     this.SQL = SQL;
     this.member = member;
     this.format = format;
@@ -525,33 +631,49 @@ export class ApkgSession {
     SQL: SqlJsStatic,
     options?: OpenSessionOptions
   ): ApkgSession {
-    const entries = readApkgEntries(bytes, fileName);
-    const member = collectionMember(entries);
+    const report = options?.onProgress;
+    report?.("reading-zip", 15, "Reading package directory…");
+    const zipIndex = readApkgZipIndex(bytes, fileName);
+    const { member, metaBytes } = collectionMemberFromIndex(zipIndex, bytes);
     const format = memberToFormat(member);
-    const mediaKeys = Object.keys(entries).filter((key) => /^\d+$/.test(key));
+    const mediaKeys = zipIndex.order.filter((key) => /^\d+$/.test(key));
 
+    const collectionZipEntry = zipIndex.entries.get(member)!;
+    const collectionEntryBytes = extractZipEntry(
+      bytes,
+      collectionZipEntry,
+      PACKAGE_LIMITS.maxCollectionBytes
+    );
+
+    report?.("validating-db", 40, "Validating database and media index…");
     let rawSqliteBytes: Uint8Array;
     let mediaNames: string[];
     let mediaIndexMap: Map<string, MediaZipEntry>;
 
     if (format === "anki21b") {
-      const checked = checkModernEntriesAndExtractMediaNames(entries, mediaKeys);
+      const checked = checkModernEntriesFromIndex(
+        zipIndex,
+        bytes,
+        collectionEntryBytes,
+        mediaKeys
+      );
       rawSqliteBytes = checked.rawSqliteBytes;
       mediaNames = checked.mediaNames;
       mediaIndexMap = checked.mediaIndexMap;
     } else {
-      rawSqliteBytes = entries[member];
-      const legacy = checkLegacyEntriesAndExtractMediaNames(entries, member, mediaKeys);
+      rawSqliteBytes = collectionEntryBytes;
+      const legacy = checkLegacyEntriesFromIndex(zipIndex, bytes, member, mediaKeys);
       mediaNames = legacy.mediaNames;
       mediaIndexMap = legacy.mediaIndexMap;
     }
 
     validateRawSqliteSafety(rawSqliteBytes, format === "anki21b" ? 18 : 11, SQL);
 
+    report?.("indexing-notes", 70, "Indexing notes and card templates…");
     // Build a tiny media-free ZIP for Collection.open() so 50 MiB media blobs are never decoded into RAM.
     const miniEntries: ArchiveEntries = {
-      ...(entries.meta ? { meta: entries.meta } : {}),
-      [member]: entries[member],
+      ...(metaBytes ? { meta: metaBytes } : {}),
+      [member]: collectionEntryBytes,
       media:
         format === "anki21b"
           ? zstdRawFrame(new Uint8Array(0))
@@ -561,11 +683,16 @@ export class ApkgSession {
     const collection = openCollectionOrThrow(miniZip, SQL);
 
     const retainSourceBytes = options?.retainSourceBytes ?? true;
-    const sourceBytes = retainSourceBytes ? new Uint8Array(bytes) : new Uint8Array(0);
-    return new ApkgSession(
+    const sourceBytes = !retainSourceBytes
+      ? new Uint8Array(0)
+      : options?.ownSourceBytes
+        ? bytes
+        : new Uint8Array(bytes);
+    const session = new ApkgSession(
       fileName,
       bytes.byteLength,
       sourceBytes,
+      zipIndex,
       SQL,
       member,
       format,
@@ -573,6 +700,8 @@ export class ApkgSession {
       mediaNames,
       mediaIndexMap
     );
+    report?.("done", 100, "Deck ready.");
+    return session;
   }
 
   inspect(): PackageInspection {
@@ -611,7 +740,8 @@ export class ApkgSession {
       quickFilter?: SearchQuickFilter;
       onlyNoteIds?: readonly number[];
     },
-    draftMap?: ReadonlyMap<number, ReadonlyMap<number, string>>
+    draftMap?: ReadonlyMap<number, ReadonlyMap<number, string>>,
+    tagDraftMap?: ReadonlyMap<number, readonly string[]>
   ): InternalNoteRecord[] {
     const query = (params.query ?? "").trim();
     const deckFilter = params.deckFilter?.trim() || undefined;
@@ -619,6 +749,51 @@ export class ApkgSession {
     const quickFilter = params.quickFilter ?? "all";
     const allowedIds = params.onlyNoteIds ? new Set<number>(params.onlyNoteIds) : null;
     const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+
+    const matchesToken = (
+      note: InternalNoteRecord,
+      effectiveTags: readonly string[],
+      searchCorpus: string,
+      rawToken: string
+    ): boolean => {
+      const negated = rawToken.startsWith("-") && rawToken.length > 1;
+      const lower = (negated ? rawToken.slice(1) : rawToken).toLowerCase();
+
+      let matchedToken = false;
+      if (lower.startsWith("tag:") && lower.length > 4) {
+        const tagTarget = lower.slice(4);
+        matchedToken = effectiveTags.some((t) => {
+          const tl = t.toLowerCase();
+          return tl === tagTarget || tl.startsWith(`${tagTarget}::`);
+        });
+      } else if (lower.startsWith("deck:") && lower.length > 5) {
+        const deckTarget = lower.slice(5);
+        matchedToken =
+          note.deckName.toLowerCase().includes(deckTarget) ||
+          note.cards.some((c) => c.deckName.toLowerCase().includes(deckTarget));
+      } else if (lower.startsWith("is:") && lower.length > 3) {
+        const stateKey = lower.slice(3);
+        if (stateKey === "new") {
+          matchedToken = note.cards.some((c) => c.queue >= 0 && c.type === 0);
+        } else if (stateKey === "learning") {
+          matchedToken = note.cards.some((c) => c.queue >= 0 && (c.type === 1 || c.type === 3));
+        } else if (stateKey === "review") {
+          matchedToken = note.cards.some((c) => c.queue >= 0 && c.type === 2);
+        } else if (stateKey === "suspended") {
+          matchedToken = note.cards.some((c) => c.queue === -1);
+        } else if (stateKey === "buried") {
+          matchedToken = note.cards.some((c) => c.queue === -2 || c.queue === -3);
+        } else if (stateKey === "leech") {
+          matchedToken = note.cards.some((c) => c.lapses >= 4);
+        } else {
+          matchedToken = searchCorpus.includes(lower);
+        }
+      } else {
+        matchedToken = searchCorpus.includes(lower);
+      }
+
+      return negated ? !matchedToken : matchedToken;
+    };
 
     const matched: InternalNoteRecord[] = [];
     for (const note of this.noteRecords) {
@@ -639,24 +814,11 @@ export class ApkgSession {
 
       if (tokens.length > 0) {
         const draftFields = draftMap?.get(note.noteId);
-        const searchCorpus =
-          draftFields && draftFields.size > 0
-            ? getEffectiveNoteView(note, draftFields).searchCorpus
-            : note.searchCorpus;
+        const draftTags = tagDraftMap?.get(note.noteId);
+        const view = getEffectiveNoteView(note, draftFields, draftTags);
         let allMatch = true;
         for (const token of tokens) {
-          const lower = token.toLowerCase();
-          if (lower.startsWith("tag:") && lower.length > 4) {
-            const tagTarget = lower.slice(4);
-            const hasTag = note.tags.some((t) => {
-              const tl = t.toLowerCase();
-              return tl === tagTarget || tl.startsWith(`${tagTarget}::`);
-            });
-            if (!hasTag) {
-              allMatch = false;
-              break;
-            }
-          } else if (!searchCorpus.includes(lower)) {
+          if (!matchesToken(note, view.tags, view.searchCorpus, token)) {
             allMatch = false;
             break;
           }
@@ -673,8 +835,33 @@ export class ApkgSession {
     const rawPage = params.page ?? 0;
     const pageSize = Math.max(1, Math.min(200, Math.floor(params.pageSize ?? 50)));
     const draftMap = buildDraftMap(params.currentDrafts);
+    const tagDraftMap = buildTagDraftMap(params.currentTagDrafts);
 
-    const matchedNotes = this.filterNotes(params, draftMap);
+    const matchedNotes = this.filterNotes(params, draftMap, tagDraftMap);
+    const sortBy = params.sortBy ?? "default";
+    if (sortBy !== "default") {
+      matchedNotes.sort((a, b) => {
+        if (sortBy === "lapses-desc") {
+          return b.totalLapses - a.totalLapses || b.totalReps - a.totalReps || a.noteId - b.noteId;
+        }
+        if (sortBy === "reps-desc") {
+          return b.totalReps - a.totalReps || a.noteId - b.noteId;
+        }
+        if (sortBy === "edited-first") {
+          const aEdited =
+            (draftMap.get(a.noteId)?.size ?? 0) > 0 || tagDraftMap.has(a.noteId) ? 1 : 0;
+          const bEdited =
+            (draftMap.get(b.noteId)?.size ?? 0) > 0 || tagDraftMap.has(b.noteId) ? 1 : 0;
+          if (aEdited !== bEdited) return bEdited - aEdited;
+          return a.noteId - b.noteId;
+        }
+        const aFront = getEffectiveNoteView(a, draftMap.get(a.noteId), tagDraftMap.get(a.noteId)).previewFront;
+        const bFront = getEffectiveNoteView(b, draftMap.get(b.noteId), tagDraftMap.get(b.noteId)).previewFront;
+        const cmp = aFront.localeCompare(bFront);
+        return sortBy === "front-desc" ? -cmp : cmp;
+      });
+    }
+
     const totalMatches = matchedNotes.length;
     if (!Number.isFinite(rawPage) || rawPage < 0) {
       return { totalMatches, page: rawPage, pageSize, items: [] };
@@ -688,7 +875,11 @@ export class ApkgSession {
     const items: NoteListItem[] = matchedNotes
       .slice(start, start + pageSize)
       .map((note) => {
-        const view = getEffectiveNoteView(note, draftMap.get(note.noteId));
+        const view = getEffectiveNoteView(
+          note,
+          draftMap.get(note.noteId),
+          tagDraftMap.get(note.noteId)
+        );
         return {
           noteId: note.noteId,
           guid: note.guid,
@@ -699,7 +890,7 @@ export class ApkgSession {
           ...(note.readonlyReason ? { readonlyReason: note.readonlyReason } : {}),
           previewFront: view.previewFront,
           previewBackOrText: view.previewBackOrText,
-          tags: [...note.tags],
+          tags: [...view.tags],
           hasReviewedCard: note.hasReviewedCard,
           hasMedia: note.hasMedia,
           isDuplicate: note.isDuplicate,
@@ -865,6 +1056,111 @@ export class ApkgSession {
     };
   }
 
+  previewBulkTags(params: BulkTagRequest): BulkTagPreviewResult {
+    const fail = (error: string): BulkTagPreviewResult => ({
+      valid: false,
+      error,
+      matchedNotesCount: 0,
+      proposedEdits: [],
+      sampleDiffs: [],
+    });
+
+    const tagCheck = validateAndNormalizeTags([params.tag]);
+    if (!tagCheck.valid) return fail(tagCheck.error);
+    if (tagCheck.tags.length === 0) {
+      return fail("Enter a tag name.");
+    }
+    const targetTag = tagCheck.tags[0];
+    const targetLower = targetTag.toLowerCase();
+
+    let replacementTag = "";
+    if (params.action === "rename") {
+      const newCheck = validateAndNormalizeTags([params.newTag ?? ""]);
+      if (!newCheck.valid) return fail(newCheck.error);
+      if (newCheck.tags.length === 0) {
+        return fail("Enter the new tag name to rename to.");
+      }
+      replacementTag = newCheck.tags[0];
+      if (replacementTag.toLowerCase() === targetLower && replacementTag === targetTag) {
+        return fail("New tag name matches the existing tag.");
+      }
+    }
+
+    const draftMap = buildDraftMap(params.currentDrafts);
+    const tagDraftMap = buildTagDraftMap(params.currentTagDrafts);
+    const candidates =
+      params.scope === "filtered"
+        ? this.filterNotes(
+            {
+              query: params.query,
+              deckFilter: params.deckFilter,
+              notetypeFilter: params.notetypeFilter,
+              quickFilter: params.quickFilter,
+              onlyNoteIds: params.onlyNoteIds,
+            },
+            draftMap,
+            tagDraftMap
+          )
+        : this.noteRecords;
+
+    const proposedEdits: BatchTagEdit[] = [];
+    const sampleDiffs: TagDiffSummary[] = [];
+
+    for (const note of candidates) {
+      const currentTags = tagDraftMap.get(note.noteId) ?? note.tags;
+      let nextTags: string[] | null = null;
+
+      if (params.action === "add") {
+        if (!currentTags.some((t) => t.toLowerCase() === targetLower)) {
+          nextTags = [...currentTags, targetTag];
+        }
+      } else if (params.action === "remove") {
+        const filtered = currentTags.filter((t) => t.toLowerCase() !== targetLower);
+        if (filtered.length !== currentTags.length) {
+          nextTags = filtered;
+        }
+      } else if (params.action === "rename") {
+        if (currentTags.some((t) => t.toLowerCase() === targetLower)) {
+          const mapped = currentTags.map((t) =>
+            t.toLowerCase() === targetLower ? replacementTag : t
+          );
+          const norm = validateAndNormalizeTags(mapped);
+          if (norm.valid) {
+            nextTags = norm.tags;
+          }
+        }
+      }
+
+      if (!nextTags) continue;
+      proposedEdits.push({ noteId: note.noteId, tags: nextTags });
+
+      if (sampleDiffs.length < 12) {
+        const beforeSet = new Set(note.tags);
+        const afterSet = new Set(nextTags);
+        const added = nextTags.filter((t) => !beforeSet.has(t));
+        const removed = note.tags.filter((t) => !afterSet.has(t));
+        sampleDiffs.push({
+          noteId: note.noteId,
+          guid: note.guid,
+          notetypeName: note.notetypeName,
+          deckName: note.deckName,
+          beforeTags: [...note.tags],
+          afterTags: nextTags,
+          added,
+          removed,
+          changed: added.length > 0 || removed.length > 0,
+        });
+      }
+    }
+
+    return {
+      valid: true,
+      matchedNotesCount: proposedEdits.length,
+      proposedEdits,
+      sampleDiffs,
+    };
+  }
+
   getNote(noteId: number): NoteDetail {
     const note = this.noteById.get(noteId);
     if (!note) {
@@ -874,6 +1170,10 @@ export class ApkgSession {
     const fields: NoteFieldDetail[] = note.fields.map((value, index) => {
       const mediaNames = extractFieldMediaRefs(value);
       const soundRefs: NoteSoundRef[] = extractFieldSoundRefs(value).map((fileName) => ({
+        fileName,
+        available: this.mediaIndex.has(fileName.normalize("NFC")),
+      }));
+      const imageRefs: NoteSoundRef[] = extractFieldImageRefs(value).map((fileName) => ({
         fileName,
         available: this.mediaIndex.has(fileName.normalize("NFC")),
       }));
@@ -891,6 +1191,7 @@ export class ApkgSession {
         hasMedia: mediaNames.length > 0,
         mediaNames,
         soundRefs,
+        imageRefs,
       };
     });
 
@@ -934,11 +1235,13 @@ export class ApkgSession {
       );
     }
 
-    const extracted = unzipSync(this.sourceBytes, {
-      filter: (file) => file.name === entry.zipKey,
-    });
-    const raw = extracted[entry.zipKey];
-    if (!raw) return null;
+    const zipEntry = this.zipIndex.entries.get(entry.zipKey);
+    if (!zipEntry) return null;
+    const raw = extractZipEntry(
+      this.sourceBytes,
+      zipEntry,
+      PACKAGE_LIMITS.maxMediaFileBytes
+    );
 
     const bytes = entry.isZstd
       ? decompressZstdToBytes(raw, PACKAGE_LIMITS.maxMediaFileBytes, fileName)
@@ -968,9 +1271,12 @@ export class ApkgSession {
     };
   }
 
-  validateBatch(edits: readonly BatchNoteEdit[]): BatchValidationResult {
-    if (edits.length === 0) {
-      return { valid: true, fieldErrors: [], diffs: [] };
+  validateBatch(
+    edits: readonly BatchNoteEdit[],
+    tagEdits: readonly BatchTagEdit[] = []
+  ): BatchValidationResult {
+    if (edits.length === 0 && tagEdits.length === 0) {
+      return { valid: true, fieldErrors: [], diffs: [], tagDiffs: [] };
     }
 
     const fieldErrors: FieldEditError[] = [];
@@ -1211,6 +1517,62 @@ export class ApkgSession {
       }
     }
 
+    // Tag edit validation
+    const seenTagNotes = new Set<number>();
+    const tagDiffs: TagDiffSummary[] = [];
+    for (const tEdit of tagEdits) {
+      const note = Number.isInteger(tEdit.noteId)
+        ? this.noteById.get(tEdit.noteId)
+        : undefined;
+      if (!note) {
+        fieldErrors.push({
+          noteId: tEdit.noteId,
+          fieldName: "Tags",
+          message: `Note ${tEdit.noteId} was not found in the collection.`,
+        });
+        continue;
+      }
+      if (seenTagNotes.has(tEdit.noteId)) {
+        fieldErrors.push({
+          noteId: tEdit.noteId,
+          fieldName: "Tags",
+          message: `Duplicate tag edit target for note ${tEdit.noteId}.`,
+        });
+        continue;
+      }
+      seenTagNotes.add(tEdit.noteId);
+      const norm = validateAndNormalizeTags(tEdit.tags);
+      if (!norm.valid) {
+        fieldErrors.push({
+          noteId: tEdit.noteId,
+          fieldName: "Tags",
+          message: norm.error,
+        });
+        continue;
+      }
+      const beforeSet = new Set(note.tags);
+      const afterSet = new Set(norm.tags);
+      const added = norm.tags.filter((t) => !beforeSet.has(t));
+      const removed = note.tags.filter((t) => !afterSet.has(t));
+      const changed =
+        added.length > 0 ||
+        removed.length > 0 ||
+        norm.tags.length !== note.tags.length ||
+        norm.tags.some((t, i) => t !== note.tags[i]);
+
+      tagDiffs.push({
+        noteId: note.noteId,
+        guid: note.guid,
+        notetypeName: note.notetypeName,
+        deckName: note.deckName,
+        beforeTags: [...note.tags],
+        afterTags: norm.tags,
+        added,
+        removed,
+        changed,
+      });
+    }
+
     const diffs: NoteDiffSummary[] = resolvedEdits.map((item) => ({
       noteId: item.note.noteId,
       guid: item.note.guid,
@@ -1227,6 +1589,7 @@ export class ApkgSession {
       valid: fieldErrors.length === 0,
       fieldErrors,
       diffs,
+      tagDiffs,
     };
   }
 
@@ -1244,104 +1607,195 @@ export class ApkgSession {
       mode: "noop",
       editedNoteCount: 0,
       diffs: [],
+      tagDiffs: [],
+    };
+  }
+
+  private prepareTableData(
+    options: TableExportOptions,
+    maxRows?: number
+  ): {
+    rowCount: number;
+    columnNames: string[];
+    allColumnNames: string[];
+    rows: string[][];
+    metaIndices: { deckCol?: number; notetypeCol?: number; tagsCol?: number };
+  } {
+    const filtered = this.filterNotes({
+      query: options.query,
+      deckFilter: options.deckFilter,
+      notetypeFilter: options.notetypeFilter,
+    });
+
+    const columnMode = options.columnMode ?? "positional";
+    const formatCell = (raw: string) =>
+      options.stripHtml
+        ? stripHtmlPreservingMediaFilenames(raw).replace(/\s+/g, " ").trim()
+        : raw;
+
+    let baseFieldColumns: string[] = [];
+    let unionFieldMode = false;
+
+    if (columnMode === "union" && filtered.length > 0) {
+      const seen = new Set<string>();
+      for (const note of filtered) {
+        for (let i = 0; i < note.fields.length; i++) {
+          const fname = note.fieldNames[i] ?? `Field ${i + 1}`;
+          if (!seen.has(fname)) {
+            seen.add(fname);
+            baseFieldColumns.push(fname);
+          }
+        }
+      }
+      unionFieldMode = true;
+    } else {
+      let maxFields = 1;
+      for (const note of filtered) {
+        if (note.fields.length > maxFields) {
+          maxFields = note.fields.length;
+        }
+      }
+      let fieldColumns: string[] | null = null;
+      if (filtered.length > 0) {
+        const firstNames = filtered[0].fieldNames;
+        const allSameFieldNames = filtered.every(
+          (n) =>
+            n.fieldNames.length === firstNames.length &&
+            n.fieldNames.every((name, idx) => name === firstNames[idx])
+        );
+        if (allSameFieldNames && firstNames.length > 0) {
+          fieldColumns = [...firstNames];
+          maxFields = firstNames.length;
+        }
+      } else if (options.notetypeFilter?.trim()) {
+        const nt = this.inspection.notetypes.find(
+          (n) => n.name === options.notetypeFilter?.trim()
+        );
+        if (nt && nt.fieldNames.length > 0) {
+          fieldColumns = [...nt.fieldNames];
+          maxFields = nt.fieldNames.length;
+        }
+      }
+      baseFieldColumns =
+        fieldColumns ?? Array.from({ length: maxFields }, (_, i) => `Field ${i + 1}`);
+    }
+
+    const allColumnNames: string[] = [...baseFieldColumns];
+    if (options.includeDeck) allColumnNames.push("Deck");
+    if (options.includeNotetype) allColumnNames.push("Note Type");
+    if (options.includeTags) allColumnNames.push("Tags");
+    if (options.includeStudyState) allColumnNames.push("Study State");
+
+    const selectedSet =
+      options.selectedColumns && options.selectedColumns.length > 0
+        ? new Set(options.selectedColumns)
+        : null;
+    const keptColIndices: number[] = [];
+    for (let i = 0; i < allColumnNames.length; i++) {
+      if (!selectedSet || selectedSet.has(allColumnNames[i])) {
+        keptColIndices.push(i);
+      }
+    }
+    const activeColIndices =
+      keptColIndices.length > 0
+        ? keptColIndices
+        : allColumnNames.map((_, i) => i);
+    const columnNames = activeColIndices.map((idx) => allColumnNames[idx]);
+
+    const metaIndices: { deckCol?: number; notetypeCol?: number; tagsCol?: number } = {};
+    columnNames.forEach((name, idx) => {
+      if (name === "Deck") metaIndices.deckCol = idx + 1;
+      else if (name === "Note Type") metaIndices.notetypeCol = idx + 1;
+      else if (name === "Tags") metaIndices.tagsCol = idx + 1;
+    });
+
+    const targetNotes = maxRows !== undefined ? filtered.slice(0, maxRows) : filtered;
+    const rows: string[][] = targetNotes.map((note) => {
+      const fullRow: string[] = [];
+      if (unionFieldMode) {
+        const valueByFieldName = new Map<string, string>();
+        for (let i = 0; i < note.fields.length; i++) {
+          const fname = note.fieldNames[i] ?? `Field ${i + 1}`;
+          if (!valueByFieldName.has(fname)) {
+            valueByFieldName.set(fname, formatCell(note.fields[i] ?? ""));
+          }
+        }
+        for (const col of baseFieldColumns) {
+          fullRow.push(valueByFieldName.get(col) ?? "");
+        }
+      } else {
+        for (let i = 0; i < baseFieldColumns.length; i++) {
+          fullRow.push(formatCell(note.fields[i] ?? ""));
+        }
+      }
+      if (options.includeDeck) fullRow.push(note.deckName);
+      if (options.includeNotetype) fullRow.push(note.notetypeName);
+      if (options.includeTags) fullRow.push(note.tags.join(" "));
+      if (options.includeStudyState) fullRow.push(summarizeNoteStudyState(note.cards));
+      return activeColIndices.map((idx) => fullRow[idx] ?? "");
+    });
+
+    return {
+      rowCount: filtered.length,
+      columnNames,
+      allColumnNames,
+      rows,
+      metaIndices,
+    };
+  }
+
+  previewTable(options: TableExportOptions): TablePreviewResult {
+    const prepared = this.prepareTableData(options, 10);
+    return {
+      rowCount: prepared.rowCount,
+      columnNames: prepared.columnNames,
+      allColumnNames: prepared.allColumnNames,
+      previewRows: prepared.rows,
     };
   }
 
   exportTable(options: TableExportOptions): TableExportResult {
-    const deckFilter = options.deckFilter?.trim() || undefined;
-    const notetypeFilter = options.notetypeFilter?.trim() || undefined;
-
-    const filtered = this.noteRecords.filter((note) => {
-      if (
-        deckFilter &&
-        !note.cards.some((c) => c.deckName === deckFilter) &&
-        note.deckName !== deckFilter
-      ) {
-        return false;
-      }
-      if (notetypeFilter && note.notetypeName !== notetypeFilter) {
-        return false;
-      }
-      return true;
-    });
-
-    let maxFields = 1;
-    for (const note of filtered) {
-      if (note.fields.length > maxFields) {
-        maxFields = note.fields.length;
-      }
-    }
-
-    let fieldColumns: string[] | null = null;
-    if (filtered.length > 0) {
-      const firstNames = filtered[0].fieldNames;
-      const allSameFieldNames = filtered.every(
-        (n) =>
-          n.fieldNames.length === firstNames.length &&
-          n.fieldNames.every((name, idx) => name === firstNames[idx])
-      );
-      if (allSameFieldNames && firstNames.length > 0) {
-        fieldColumns = [...firstNames];
-        maxFields = firstNames.length;
-      }
-    } else if (notetypeFilter) {
-      const nt = this.inspection.notetypes.find((n) => n.name === notetypeFilter);
-      if (nt && nt.fieldNames.length > 0) {
-        fieldColumns = [...nt.fieldNames];
-        maxFields = nt.fieldNames.length;
-      }
-    }
-
-    if (!fieldColumns) {
-      fieldColumns = Array.from({ length: maxFields }, (_, i) => `Field ${i + 1}`);
-    }
-
-    const columnNames: string[] = [...fieldColumns];
-    if (options.includeDeck) columnNames.push("Deck");
-    if (options.includeNotetype) columnNames.push("Note Type");
-    if (options.includeTags) columnNames.push("Tags");
-    if (options.includeStudyState) columnNames.push("Study State");
-
-    const rows: string[][] = filtered.map((note) => {
-      const row: string[] = [];
-      for (let i = 0; i < maxFields; i++) {
-        const raw = note.fields[i] ?? "";
-        row.push(
-          options.stripHtml
-            ? stripHtmlPreservingMediaFilenames(raw).replace(/\s+/g, " ").trim()
-            : raw
-        );
-      }
-      if (options.includeDeck) row.push(note.deckName);
-      if (options.includeNotetype) row.push(note.notetypeName);
-      if (options.includeTags) row.push(note.tags.join(" "));
-      if (options.includeStudyState) row.push(summarizeNoteStudyState(note.cards));
-      return row;
-    });
-
-    const formatted = serializeTableOutput(options.format, columnNames, rows, options.utf8Bom);
+    const prepared = this.prepareTableData(options);
+    const formatted = serializeTableOutput(
+      options.format,
+      prepared.columnNames,
+      prepared.rows,
+      options.utf8Bom,
+      options.ankiImportHeaders
+        ? {
+            html: !options.stripHtml,
+            ...prepared.metaIndices,
+          }
+        : undefined
+    );
     return {
       bytes: formatted.bytes,
       fileName: buildTableOutputFileName(this.fileName, options.format),
       mimeType: formatted.mimeType,
-      rowCount: rows.length,
-      columnNames,
-      previewRows: rows.slice(0, 10),
+      rowCount: prepared.rowCount,
+      columnNames: prepared.columnNames,
+      allColumnNames: prepared.allColumnNames,
+      previewRows: prepared.rows.slice(0, 10),
     };
   }
 
-  async exportBatch(edits: readonly BatchNoteEdit[]): Promise<ExportResult> {
+  async exportBatch(
+    edits: readonly BatchNoteEdit[],
+    tagEdits: readonly BatchTagEdit[] = [],
+    onProgress?: ProgressCallback
+  ): Promise<ExportResult> {
     if (this.sourceBytes.byteLength === 0) {
       throw new EngineError(
         "INTERNAL_ERROR",
         "Source archive bytes were not retained for this session."
       );
     }
-    if (edits.length === 0) {
+    if (edits.length === 0 && tagEdits.length === 0) {
       return this.exportNoop();
     }
 
-    const validation = this.validateBatch(edits);
+    onProgress?.("validating-db", 15, "Validating edits…");
+    const validation = this.validateBatch(edits, tagEdits);
     if (!validation.valid) {
       throw new BatchEditError(
         validation.fieldErrors[0]?.message ?? "Batch edit validation failed.",
@@ -1349,18 +1803,29 @@ export class ApkgSession {
       );
     }
 
-    const changedByNote = new Map<number, Map<number, string>>();
+    const changedFieldsByNote = new Map<number, Map<number, string>>();
     for (const diff of validation.diffs) {
       if (!diff.changed) continue;
-      let map = changedByNote.get(diff.noteId);
+      let map = changedFieldsByNote.get(diff.noteId);
       if (!map) {
         map = new Map();
-        changedByNote.set(diff.noteId, map);
+        changedFieldsByNote.set(diff.noteId, map);
       }
       map.set(diff.fieldIndex, diff.afterValue);
     }
 
-    if (changedByNote.size === 0) {
+    const changedTagsByNote = new Map<number, string[]>();
+    for (const tDiff of validation.tagDiffs) {
+      if (!tDiff.changed) continue;
+      changedTagsByNote.set(tDiff.noteId, tDiff.afterTags);
+    }
+
+    const touchedIds = new Set<number>([
+      ...changedFieldsByNote.keys(),
+      ...changedTagsByNote.keys(),
+    ]);
+
+    if (touchedIds.size === 0) {
       return {
         bytes: this.sourceBytes.slice(),
         fileName: buildOutputFileName(this.fileName, "noop"),
@@ -1368,32 +1833,134 @@ export class ApkgSession {
         mode: "noop",
         editedNoteCount: 0,
         diffs: validation.diffs,
+        tagDiffs: validation.tagDiffs,
       };
     }
 
-    const bytes = await this.writeFormatPreservingEdits(changedByNote);
+    const bytes = await this.writeFormatPreservingEdits(
+      changedFieldsByNote,
+      changedTagsByNote,
+      onProgress
+    );
     return {
       bytes,
       fileName: buildOutputFileName(this.fileName, "edited"),
       format: this.format,
       mode: "edit",
-      editedNoteCount: changedByNote.size,
+      editedNoteCount: touchedIds.size,
       diffs: validation.diffs,
+      tagDiffs: validation.tagDiffs,
+    };
+  }
+
+  async exportPrunedMedia(namesToRemove?: readonly string[]): Promise<PruneMediaResult> {
+    if (this.sourceBytes.byteLength === 0) {
+      throw new EngineError(
+        "INTERNAL_ERROR",
+        "Source archive bytes were not retained for this session."
+      );
+    }
+
+    const targets = namesToRemove ?? this.inspection.unusedMediaNames;
+    const removeSet = new Set(targets.map((n) => n.normalize("NFC")));
+    const surviving: {
+      normalizedName: string;
+      entry: MediaZipEntry;
+      newKey: string;
+    }[] = [];
+    const removals = new Set<string>();
+    const renames = new Map<string, string>();
+    let savedBytes = 0;
+
+    // Preserve deterministic original numeric order for surviving media entries
+    const orderedEntries = Array.from(this.mediaIndex.entries()).sort((a, b) => {
+      const na = Number(a[1].zipKey);
+      const nb = Number(b[1].zipKey);
+      if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+      return a[1].zipKey.localeCompare(b[1].zipKey);
+    });
+
+    for (const [normalizedName, entry] of orderedEntries) {
+      if (removeSet.has(normalizedName)) {
+        removals.add(entry.zipKey);
+        savedBytes += entry.byteLength;
+      } else {
+        const newKey = String(surviving.length);
+        surviving.push({ normalizedName, entry, newKey });
+        if (newKey !== entry.zipKey) {
+          renames.set(entry.zipKey, newKey);
+        }
+      }
+    }
+
+    if (removals.size === 0) {
+      return {
+        bytes: this.sourceBytes.slice(),
+        fileName: buildOutputFileName(this.fileName, "pruned"),
+        format: this.format,
+        removedCount: 0,
+        savedBytes: 0,
+        remainingMediaCount: surviving.length,
+      };
+    }
+
+    let nextMediaIndexBytes: Uint8Array;
+    if (this.format === "anki21b") {
+      const nextProtoEntries: DecodedMediaEntry[] = surviving.map(({ entry }) => ({
+        name: entry.protoEntry?.name ?? "",
+        ...(entry.protoEntry?.size !== undefined ? { size: entry.protoEntry.size } : {}),
+        ...(entry.protoEntry?.sha1 ? { sha1: entry.protoEntry.sha1 } : {}),
+      }));
+      nextMediaIndexBytes = zstdRawFrame(encodeMediaEntries(nextProtoEntries));
+    } else {
+      const legacyMap: Record<string, string> = {};
+      for (const { entry, newKey } of surviving) {
+        legacyMap[newKey] = entry.originalName;
+      }
+      nextMediaIndexBytes = new TextEncoder().encode(JSON.stringify(legacyMap));
+    }
+
+    const replacements = new Map<string, ZipPatchReplacement>([
+      ["media", { data: nextMediaIndexBytes, level: 6 }],
+    ]);
+    const outBytes = patchZipArchive(
+      this.sourceBytes,
+      this.zipIndex,
+      replacements,
+      removals,
+      renames
+    );
+
+    return {
+      bytes: outBytes,
+      fileName: buildOutputFileName(this.fileName, "pruned"),
+      format: this.format,
+      removedCount: removals.size,
+      savedBytes,
+      remainingMediaCount: surviving.length,
     };
   }
 
   private async writeFormatPreservingEdits(
-    changedByNote: Map<number, Map<number, string>>
+    changedByNote: Map<number, Map<number, string>>,
+    changedTagsByNote: Map<number, string[]>,
+    onProgress?: ProgressCallback
   ): Promise<Uint8Array> {
-    const entries: ArchiveEntries = unzipSync(this.sourceBytes);
+    onProgress?.("writing-db", 40, "Updating database records…");
+    const collectionZipEntry = this.zipIndex.entries.get(this.member)!;
+    const collectionEntryBytes = extractZipEntry(
+      this.sourceBytes,
+      collectionZipEntry,
+      PACKAGE_LIMITS.maxCollectionBytes
+    );
     const rawDbBytes =
       this.format === "anki21b"
         ? decompressZstdToBytes(
-            entries["collection.anki21b"],
+            collectionEntryBytes,
             PACKAGE_LIMITS.maxCollectionBytes,
             "collection.anki21b"
           )
-        : entries[this.member];
+        : collectionEntryBytes;
 
     const db = new this.SQL.Database(rawDbBytes);
     let exportedDb: Uint8Array;
@@ -1420,12 +1987,15 @@ export class ApkgSession {
       }
 
       const nowSecs = Math.floor(Date.now() / 1000);
-      const sortedNoteIds = Array.from(changedByNote.keys()).sort((a, b) => a - b);
+      const sortedNoteIds = Array.from(
+        new Set<number>([...changedByNote.keys(), ...changedTagsByNote.keys()])
+      ).sort((a, b) => a - b);
 
       // Precompute async SHA-1 checksums outside SQLite transaction
       const updates: {
         note: InternalNoteRecord;
         editedFlds: string;
+        editedTags: string;
         nextSfld: string | null;
         nextCsum: number | null;
         nextMod: number;
@@ -1433,27 +2003,43 @@ export class ApkgSession {
 
       for (const noteId of sortedNoteIds) {
         const note = this.noteById.get(noteId)!;
-        const fieldMap = changedByNote.get(noteId)!;
-        const afterFields = [...note.fields];
-        for (const [idx, val] of fieldMap) {
-          afterFields[idx] = val;
+        const fieldMap = changedByNote.get(noteId);
+        let editedFlds = note.rawFlds;
+        let nextSfld: string | null = null;
+        let nextCsum: number | null = null;
+
+        if (fieldMap && fieldMap.size > 0) {
+          const afterFields = [...note.fields];
+          for (const [idx, val] of fieldMap) {
+            afterFields[idx] = val;
+          }
+          editedFlds = afterFields.join("\x1f");
+          const sortIdx = note.sortFieldIndex;
+          const sortChanged =
+            (afterFields[sortIdx] ?? "") !== (note.fields[sortIdx] ?? "");
+          nextSfld = sortChanged
+            ? stripHtmlPreservingMediaFilenames(afterFields[sortIdx] ?? "")
+            : null;
+          const field0Changed = (afterFields[0] ?? "") !== (note.fields[0] ?? "");
+          nextCsum = field0Changed
+            ? await fieldChecksum(
+                stripHtmlPreservingMediaFilenames(afterFields[0] ?? "")
+              )
+            : null;
         }
-        const editedFlds = afterFields.join("\x1f");
-        const sortIdx = note.sortFieldIndex;
-        const sortChanged =
-          (afterFields[sortIdx] ?? "") !== (note.fields[sortIdx] ?? "");
-        const nextSfld = sortChanged
-          ? stripHtmlPreservingMediaFilenames(afterFields[sortIdx] ?? "")
-          : null;
-        const field0Changed = (afterFields[0] ?? "") !== (note.fields[0] ?? "");
-        const nextCsum = field0Changed
-          ? await fieldChecksum(
-              stripHtmlPreservingMediaFilenames(afterFields[0] ?? "")
-            )
-          : null;
+
+        const nextTagsArr = changedTagsByNote.get(noteId);
+        const editedTags = nextTagsArr ? formatAnkiTagsColumn(nextTagsArr) : note.rawTags;
         const nextMod = Math.max(note.mod + 1, nowSecs);
 
-        updates.push({ note, editedFlds, nextSfld, nextCsum, nextMod });
+        updates.push({
+          note,
+          editedFlds,
+          editedTags,
+          nextSfld,
+          nextCsum,
+          nextMod,
+        });
       }
 
       db.run("BEGIN");
@@ -1462,13 +2048,15 @@ export class ApkgSession {
           db.run(
             `UPDATE notes
              SET flds = ?,
+                 tags = ?,
                  sfld = coalesce(?, sfld),
                  csum = coalesce(?, csum),
                  mod = max(mod + 1, ?),
                  usn = -1
-             WHERE id = ? AND guid = ? AND mid = ? AND flds = ?`,
+             WHERE id = ? AND guid = ? AND mid = ? AND flds = ? AND tags = ?`,
             [
               u.editedFlds,
+              u.editedTags,
               u.nextSfld,
               u.nextCsum,
               u.nextMod,
@@ -1476,6 +2064,7 @@ export class ApkgSession {
               u.note.guid,
               u.note.mid,
               u.note.rawFlds,
+              u.note.rawTags,
             ]
           );
           if (db.getRowsModified() !== 1) {
@@ -1500,18 +2089,15 @@ export class ApkgSession {
       db.close();
     }
 
-    if (this.format === "anki21b") {
-      entries["collection.anki21b"] = zstdRawFrame(exportedDb);
-      const zipInput: Record<string, [Uint8Array, { level: 0 | 6 }]> = {};
-      for (const [key, val] of Object.entries(entries)) {
-        const level: 0 | 6 = /^\d+$/.test(key) || key === "meta" ? 0 : 6;
-        zipInput[key] = [val, { level }];
-      }
-      return zipSync(zipInput);
-    }
-
-    entries[this.member] = exportedDb;
-    return zipSync(entries);
+    onProgress?.("packaging", 75, "Packaging updated .apkg…");
+    const replacementData =
+      this.format === "anki21b" ? zstdRawFrame(exportedDb) : exportedDb;
+    const replacements = new Map<string, ZipPatchReplacement>([
+      [this.member, { data: replacementData, level: 6 }],
+    ]);
+    const out = patchZipArchive(this.sourceBytes, this.zipIndex, replacements);
+    onProgress?.("done", 100, "Export ready.");
+    return out;
   }
 
   private buildIndexAndInspection(
@@ -1583,35 +2169,55 @@ export class ApkgSession {
 
     const ntNoteCounts = new Map<number, number>();
     const ntCardCounts = new Map<number, number>();
-    const allFields: string[] = [];
+    const referencedFieldMedia = new Set<string>();
+    const tagCounts = new Map<string, number>();
     let editableNoteCount = 0;
     let readonlyNoteCount = 0;
 
     for (const row of data.notes) {
       const fields = row.flds.split("\x1f");
-      for (const f of fields) {
-        allFields.push(f);
+      let noteHasMedia = false;
+      const strippedFields: string[] = new Array(fields.length);
+      for (let i = 0; i < fields.length; i++) {
+        const f = fields[i];
+        const refs = extractFieldMediaRefs(f);
+        if (refs.length > 0) {
+          noteHasMedia = true;
+          for (const ref of refs) {
+            referencedFieldMedia.add(ref);
+          }
+        }
+        strippedFields[i] = stripHtmlPreservingMediaFilenames(f).replace(/\s+/g, " ").trim();
       }
 
       const rawCards = [...(cardsByNoteId.get(row.id) ?? [])].sort(
         (a, b) => a.ord - b.ord
       );
       const cardOrds = rawCards.map((c) => c.ord);
-      const cards: NoteCardSummary[] = rawCards.map((c) => ({
-        id: c.id,
-        ord: c.ord,
-        did: c.did,
-        deckName: deckById.get(c.did) ?? "Default",
-        type: c.type,
-        queue: c.queue,
-        reps: c.reps,
-        lapses: c.lapses,
-        ivl: c.ivl,
-        hasReviewed: c.type !== 0 || c.reps > 0,
-      }));
+      let totalReps = 0;
+      let totalLapses = 0;
+      const cards: NoteCardSummary[] = rawCards.map((c) => {
+        totalReps += c.reps;
+        totalLapses += c.lapses;
+        return {
+          id: c.id,
+          ord: c.ord,
+          did: c.did,
+          deckName: deckById.get(c.did) ?? "Default",
+          type: c.type,
+          queue: c.queue,
+          reps: c.reps,
+          lapses: c.lapses,
+          ivl: c.ivl,
+          hasReviewed: c.type !== 0 || c.reps > 0,
+        };
+      });
       const hasReviewedCard = cards.some((c) => c.hasReviewed);
       const deckName = cards[0]?.deckName ?? deckNames[0] ?? "Default";
       const tags = row.tags.trim() ? row.tags.trim().split(/\s+/) : [];
+      for (const t of tags) {
+        tagCounts.set(t, (tagCounts.get(t) ?? 0) + 1);
+      }
 
       ntNoteCounts.set(row.mid, (ntNoteCounts.get(row.mid) ?? 0) + 1);
       ntCardCounts.set(row.mid, (ntCardCounts.get(row.mid) ?? 0) + cards.length);
@@ -1651,24 +2257,19 @@ export class ApkgSession {
         editableNoteCount++;
       }
 
-      const strippedFields = fields.map((f) =>
-        stripHtmlPreservingMediaFilenames(f).replace(/\s+/g, " ").trim()
-      );
       const previewFront = strippedFields[0] || fields[0] || "";
       const previewBackOrText =
         eligibility === "cloze"
           ? strippedFields[1] || fields[0] || ""
           : strippedFields[1] || fields[1] || strippedFields[0] || "";
 
-      const searchCorpus = [
-        ...fields,
-        ...strippedFields,
-        tags.join(" "),
+      const searchCorpus = buildSearchCorpus(
+        fields,
+        strippedFields,
+        tags,
         notetypeName,
-        deckName,
-      ]
-        .join("\n")
-        .toLowerCase();
+        deckName
+      );
 
       const record: InternalNoteRecord = {
         noteId: row.id,
@@ -1677,6 +2278,7 @@ export class ApkgSession {
         mod: row.mod,
         usn: row.usn,
         tags,
+        rawTags: row.tags,
         fields,
         rawFlds: row.flds,
         deckName,
@@ -1691,8 +2293,10 @@ export class ApkgSession {
         templates,
         cards,
         cardOrds,
+        totalReps,
+        totalLapses,
         hasReviewedCard,
-        hasMedia: fields.some((f) => extractFieldMediaRefs(f).length > 0),
+        hasMedia: noteHasMedia,
         isDuplicate: false,
         previewFront,
         previewBackOrText,
@@ -1702,11 +2306,14 @@ export class ApkgSession {
       this.noteById.set(record.noteId, record);
     }
 
-    // Duplicate detection by normalized non-empty sort field
+    // Duplicate detection by normalized non-empty sort field (reusing precomputed stripped text)
     const dupBuckets = new Map<string, { displayText: string; noteIds: number[] }>();
     for (const record of this.noteRecords) {
       const sortRaw = record.fields[record.sortFieldIndex] ?? "";
-      const plain = stripHtmlPreservingMediaFilenames(sortRaw).replace(/\s+/g, " ").trim();
+      const plain =
+        record.sortFieldIndex === 0
+          ? record.previewFront
+          : stripHtmlPreservingMediaFilenames(sortRaw).replace(/\s+/g, " ").trim();
       if (!plain) continue;
       const key = plain.toLowerCase();
       let bucket = dupBuckets.get(key);
@@ -1743,10 +2350,14 @@ export class ApkgSession {
     }));
 
     const templateStrings: string[] = [];
+    let hasDynamicTemplateScripts = false;
     const notetypes: NotetypeSummary[] = data.notetypes.map((nt) => {
       const cls = ntClassificationById.get(nt.id)!;
       for (const t of cls.templates) {
         templateStrings.push(t.qFormat, t.aFormat);
+        if (/<script\b/i.test(t.qFormat) || /<script\b/i.test(t.aFormat)) {
+          hasDynamicTemplateScripts = true;
+        }
       }
       return {
         id: nt.id,
@@ -1760,16 +2371,35 @@ export class ApkgSession {
       };
     });
 
-    const mediaRefs = inspectMediaReferences(allFields, mediaNames);
+    const normalizedAvailableMedia = new Set<string>();
+    for (const name of mediaNames) {
+      normalizedAvailableMedia.add(name.normalize("NFC"));
+    }
+    const missingMediaNames: string[] = [];
+    let availableMediaCount = 0;
+    for (const ref of referencedFieldMedia) {
+      if (normalizedAvailableMedia.has(ref)) {
+        availableMediaCount++;
+      } else {
+        missingMediaNames.push(ref);
+      }
+    }
+    missingMediaNames.sort();
+
     const templateRefs = inspectMediaReferences(templateStrings, mediaNames);
     const allReferencedSet = new Set<string>([
-      ...mediaRefs.referencedSet,
+      ...referencedFieldMedia,
       ...templateRefs.referencedSet,
     ]);
 
     const unusedMediaNames = mediaNames
       .filter((name) => !allReferencedSet.has(name.normalize("NFC")))
       .sort();
+
+    let unusedMediaTotalBytes = 0;
+    for (const name of unusedMediaNames) {
+      unusedMediaTotalBytes += this.mediaIndex.get(name.normalize("NFC"))?.byteLength ?? 0;
+    }
 
     const largestMediaFiles: MediaFileSizeItem[] = Array.from(this.mediaIndex.entries())
       .map(([name, meta]) => ({
@@ -1805,6 +2435,10 @@ export class ApkgSession {
       data.revlog.length > 0 ||
       data.cards.some((c) => c.type !== 0 || c.reps > 0);
 
+    const allTags: TagCountItem[] = Array.from(tagCounts.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
     return {
       format: this.format,
       fileName: this.fileName,
@@ -1820,18 +2454,21 @@ export class ApkgSession {
       presetNames: data.deckConfig.map((dc) => dc.name),
       mediaFileCount: mediaNames.length,
       mediaRefs: {
-        referencedCount: mediaRefs.referencedCount,
-        availableCount: mediaRefs.availableCount,
-        missingNames: mediaRefs.missingNames,
+        referencedCount: referencedFieldMedia.size,
+        availableCount: availableMediaCount,
+        missingNames: missingMediaNames,
       },
-      missingMediaNames: [...mediaRefs.missingNames],
+      missingMediaNames: [...missingMediaNames],
       unusedMediaNames,
+      unusedMediaTotalBytes,
+      hasDynamicTemplateScripts,
       largestMediaFiles,
       cardStates,
       duplicateGroups,
       duplicateNoteCount,
       editableNoteCount,
       readonlyNoteCount,
+      allTags,
     };
   }
 }
@@ -1857,7 +2494,10 @@ function openCollectionOrThrow(bytes: Uint8Array, SQL: SqlJsStatic): Collection 
   }
 }
 
-function buildOutputFileName(inputName: string, suffix: "edited" | "noop"): string {
+function buildOutputFileName(
+  inputName: string,
+  suffix: "edited" | "noop" | "pruned"
+): string {
   const base = inputName.replace(/\.apkg$/i, "") || "deck";
   return `${base}.${suffix}.apkg`;
 }
@@ -1958,11 +2598,37 @@ function serializeTableOutput(
   format: TableExportFormat,
   columnNames: readonly string[],
   rows: readonly string[][],
-  utf8Bom: boolean
+  utf8Bom: boolean,
+  ankiHeaders?: {
+    html: boolean;
+    deckCol?: number;
+    notetypeCol?: number;
+    tagsCol?: number;
+  }
 ): { bytes: Uint8Array; mimeType: string } {
+  const buildAnkiHeaderLines = (sep: "comma" | "tab"): string[] => {
+    if (!ankiHeaders) return [];
+    const headerLines = [
+      `#separator:${sep}`,
+      `#html:${ankiHeaders.html ? "true" : "false"}`,
+    ];
+    if (ankiHeaders.notetypeCol) {
+      headerLines.push(`#notetype column:${ankiHeaders.notetypeCol}`);
+    }
+    if (ankiHeaders.deckCol) {
+      headerLines.push(`#deck column:${ankiHeaders.deckCol}`);
+    }
+    if (ankiHeaders.tagsCol) {
+      headerLines.push(`#tags column:${ankiHeaders.tagsCol}`);
+    }
+    return headerLines;
+  };
+
   if (format === "csv") {
+    const headerComments = buildAnkiHeaderLines("comma");
     const lines = [
-      columnNames.map(escapeCsvCell).join(","),
+      ...headerComments,
+      ...(ankiHeaders ? [] : [columnNames.map(escapeCsvCell).join(",")]),
       ...rows.map((row) => row.map(escapeCsvCell).join(",")),
     ];
     return {
@@ -1972,8 +2638,10 @@ function serializeTableOutput(
   }
 
   if (format === "tsv") {
+    const headerComments = buildAnkiHeaderLines("tab");
     const lines = [
-      columnNames.map(sanitizeTsvCell).join("\t"),
+      ...headerComments,
+      ...(ankiHeaders ? [] : [columnNames.map(sanitizeTsvCell).join("\t")]),
       ...rows.map((row) => row.map(sanitizeTsvCell).join("\t")),
     ];
     return {

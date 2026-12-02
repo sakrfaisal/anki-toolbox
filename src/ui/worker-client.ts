@@ -1,8 +1,11 @@
 import type {
   BatchNoteEdit,
+  BatchTagEdit,
   BatchValidationResult,
   BulkReplacePreviewResult,
   BulkReplaceRequest,
+  BulkTagPreviewResult,
+  BulkTagRequest,
   DeckDiffMatchMode,
   DeckDiffReport,
   EngineErrorCode,
@@ -12,9 +15,13 @@ import type {
   NoteDetail,
   NoteListItem,
   PackageInspection,
+  PruneMediaResult,
   SearchQuickFilter,
+  SearchSortBy,
   TableExportOptions,
   TableExportResult,
+  TablePreviewResult,
+  WorkerProgressStage,
   WorkerRequest,
   WorkerResponse,
 } from "../engine/types.ts";
@@ -25,6 +32,14 @@ export interface WorkerSearchResult {
   pageSize: number;
   items: NoteListItem[];
 }
+
+export interface WorkerProgressEvent {
+  stage: WorkerProgressStage;
+  percent: number;
+  message: string;
+}
+
+export type WorkerProgressHandler = (event: WorkerProgressEvent) => void;
 
 export class WorkerClientError extends Error {
   readonly code: EngineErrorCode;
@@ -45,6 +60,7 @@ export class WorkerClientError extends Error {
 interface PendingRequest {
   resolve: (value: WorkerResponse) => void;
   reject: (reason: unknown) => void;
+  onProgress?: WorkerProgressHandler;
 }
 
 export class ApkgWorkerClient {
@@ -64,6 +80,16 @@ export class ApkgWorkerClient {
       const msg = event.data;
       const entry = this.pending.get(msg.requestId);
       if (!entry) return;
+
+      if (msg.type === "progress") {
+        entry.onProgress?.({
+          stage: msg.stage,
+          percent: msg.percent,
+          message: msg.message,
+        });
+        return;
+      }
+
       this.pending.delete(msg.requestId);
 
       if (msg.type === "error") {
@@ -105,7 +131,8 @@ export class ApkgWorkerClient {
   }
 
   private send<T extends WorkerResponse>(
-    buildRequest: (requestId: number) => WorkerRequest
+    buildRequest: (requestId: number) => WorkerRequest,
+    onProgress?: WorkerProgressHandler
   ): Promise<T> {
     const worker = this.ensureWorker();
     const requestId = this.nextRequestId++;
@@ -114,18 +141,23 @@ export class ApkgWorkerClient {
       this.pending.set(requestId, {
         resolve: (value) => resolve(value as T),
         reject,
+        onProgress,
       });
       worker.postMessage(req);
     });
   }
 
-  async open(file: File): Promise<PackageInspection> {
+  async open(
+    file: File,
+    onProgress?: WorkerProgressHandler
+  ): Promise<PackageInspection> {
     const res = await this.send<Extract<WorkerResponse, { type: "opened" }>>(
       (requestId) => ({
         type: "open",
         requestId,
         file,
-      })
+      }),
+      onProgress
     );
     return res.inspection;
   }
@@ -135,8 +167,10 @@ export class ApkgWorkerClient {
     deckFilter?: string;
     notetypeFilter?: string;
     quickFilter?: SearchQuickFilter;
+    sortBy?: SearchSortBy;
     onlyNoteIds?: number[];
     currentDrafts?: BatchNoteEdit[];
+    currentTagDrafts?: BatchTagEdit[];
     page: number;
     pageSize: number;
   }): Promise<WorkerSearchResult> {
@@ -149,8 +183,10 @@ export class ApkgWorkerClient {
       deckFilter: params.deckFilter,
       notetypeFilter: params.notetypeFilter,
       quickFilter: params.quickFilter,
+      sortBy: params.sortBy,
       onlyNoteIds: params.onlyNoteIds,
       currentDrafts: params.currentDrafts,
+      currentTagDrafts: params.currentTagDrafts,
       page: params.page,
       pageSize: params.pageSize,
     }));
@@ -184,29 +220,51 @@ export class ApkgWorkerClient {
     return res.file;
   }
 
-  async validateBatch(edits: BatchNoteEdit[]): Promise<BatchValidationResult> {
+  async validateBatch(
+    edits: BatchNoteEdit[],
+    tagEdits: BatchTagEdit[] = []
+  ): Promise<BatchValidationResult> {
     const res = await this.send<
       Extract<WorkerResponse, { type: "batch-validated" }>
     >((requestId) => ({
       type: "validate-batch",
       requestId,
       edits,
+      tagEdits,
     }));
     return {
       valid: res.valid,
       fieldErrors: res.fieldErrors,
       diffs: res.diffs,
+      tagDiffs: res.tagDiffs,
     };
   }
 
-  async exportBatch(edits: BatchNoteEdit[]): Promise<ExportResult> {
+  async exportBatch(
+    edits: BatchNoteEdit[],
+    tagEdits: BatchTagEdit[] = [],
+    onProgress?: WorkerProgressHandler
+  ): Promise<ExportResult> {
     const res = await this.send<Extract<WorkerResponse, { type: "exported" }>>(
       (requestId) => ({
         type: "export-batch",
         requestId,
         edits,
-      })
+        tagEdits,
+      }),
+      onProgress
     );
+    return res.result;
+  }
+
+  async previewTable(options: TableExportOptions): Promise<TablePreviewResult> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "table-preview" }>
+    >((requestId) => ({
+      type: "preview-table",
+      requestId,
+      options,
+    }));
     return res.result;
   }
 
@@ -234,20 +292,54 @@ export class ApkgWorkerClient {
     return res.result;
   }
 
+  async previewBulkTags(
+    params: BulkTagRequest
+  ): Promise<BulkTagPreviewResult> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "bulk-tags-preview" }>
+    >((requestId) => ({
+      type: "preview-bulk-tags",
+      requestId,
+      params,
+    }));
+    return res.result;
+  }
+
+  async exportPrunedMedia(
+    namesToRemove?: string[],
+    onProgress?: WorkerProgressHandler
+  ): Promise<PruneMediaResult> {
+    const res = await this.send<
+      Extract<WorkerResponse, { type: "pruned-media-exported" }>
+    >(
+      (requestId) => ({
+        type: "export-pruned-media",
+        requestId,
+        namesToRemove,
+      }),
+      onProgress
+    );
+    return res.result;
+  }
+
   async diffDecks(
     fileA: File,
     fileB: File,
-    matchMode: DeckDiffMatchMode
+    matchMode: DeckDiffMatchMode,
+    onProgress?: WorkerProgressHandler
   ): Promise<DeckDiffReport> {
     const res = await this.send<
       Extract<WorkerResponse, { type: "decks-diffed" }>
-    >((requestId) => ({
-      type: "diff-decks",
-      requestId,
-      fileA,
-      fileB,
-      matchMode,
-    }));
+    >(
+      (requestId) => ({
+        type: "diff-decks",
+        requestId,
+        fileA,
+        fileB,
+        matchMode,
+      }),
+      onProgress
+    );
     return res.report;
   }
 

@@ -524,3 +524,26 @@ export function extractFieldSoundRefs(field: string): string[] {
   }
   return refs;
 }
+
+const IMG_TAG_SRC_RE = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
+
+/**
+ * Extracts deduplicated local `<img src="...">` filenames referenced by a field in appearance order.
+ */
+export function extractFieldImageRefs(field: string): string[] {
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  IMG_TAG_SRC_RE.lastIndex = 0;
+  let imgMatch: RegExpExecArray | null;
+  while ((imgMatch = IMG_TAG_SRC_RE.exec(field)) !== null) {
+    const raw = (imgMatch[1] ?? imgMatch[2] ?? imgMatch[3] ?? "").trim();
+    if (raw && !/^(?:https?:|data:|blob:)/i.test(raw)) {
+      const normalized = decodeHtmlEntitiesForMedia(raw);
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        refs.push(normalized);
+      }
+    }
+  }
+  return refs;
+}

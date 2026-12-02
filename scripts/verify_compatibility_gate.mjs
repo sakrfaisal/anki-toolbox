@@ -15,6 +15,7 @@ import {
   zstdRawFrame,
 } from "../src/engine/apkg-engine.ts";
 import { PACKAGE_LIMITS } from "../src/engine/limits.ts";
+import { decodeMediaEntries, encodeMediaEntries } from "../src/engine/protobuf.ts";
 import { decompressZstdToBytes } from "../src/engine/zstd.ts";
 import { BatchEditError, EngineError } from "../src/engine/types.ts";
 
@@ -530,6 +531,74 @@ async function runCompatibilityChecks(outDir) {
       name,
       origPath: path.join(fixturesDir, name),
       editedPath,
+    });
+  }
+
+  // G. Tag-edit & unused-media-pruning round-trip artifacts for Anki 26.9.4 contract verification
+  manifest.phase3 = { tagEdits: [], prunedMedia: [] };
+  for (const [fixtureName, expectedFormat] of [
+    ["m1-modern.apkg", "anki21b"],
+    ["m1-legacy-anki2.apkg", "anki2"],
+  ]) {
+    const orig = readFixture(fixtureName);
+    const session = ApkgSession.open(orig, fixtureName, SQL);
+    const firstItem = session.search({ query: "", page: 0, pageSize: 1 }).items[0];
+    assert.ok(firstItem);
+    const firstDetail = session.getNote(firstItem.noteId);
+    const edited = await session.exportBatch([], [
+      { noteId: firstDetail.noteId, tags: [...firstDetail.tags, "compat-phase3-tag"] },
+    ]);
+    assert.equal(edited.editedNoteCount, 1);
+    const stem = fixtureName.replace(/\.apkg$/, "");
+    const editedPath = path.join(outDir, `${stem}.tags-edited.apkg`);
+    fs.writeFileSync(editedPath, edited.bytes);
+    manifest.phase3.tagEdits.push({
+      fixtureName,
+      format: expectedFormat,
+      origPath: path.join(fixturesDir, fixtureName),
+      editedPath,
+      editedNoteId: firstDetail.noteId,
+      addedTag: "compat-phase3-tag",
+    });
+  }
+
+  for (const [fixtureName, expectedFormat] of [
+    ["modern-fsrs.apkg", "anki21b"],
+    ["legacy-v11.apkg", "anki21"],
+  ]) {
+    const orig = readFixture(fixtureName);
+    const entries = unzipSync(orig);
+    const extraPayload = new TextEncoder().encode("orphan-compat-unused-payload");
+    if (expectedFormat === "anki21b") {
+      const idxBytes = decompressZstdToBytes(entries.media, PACKAGE_LIMITS.maxMediaIndexBytes, "media");
+      const list = decodeMediaEntries(idxBytes);
+      const nextIdx = String(list.length);
+      list.push({ name: "orphan-compat-unused.bin", size: extraPayload.byteLength });
+      entries.media = zstdRawFrame(encodeMediaEntries(list));
+      entries[nextIdx] = zstdRawFrame(extraPayload);
+    } else {
+      const map = JSON.parse(new TextDecoder().decode(entries.media));
+      const nextIdx = String(Object.keys(map).length);
+      map[nextIdx] = "orphan-compat-unused.bin";
+      entries.media = new TextEncoder().encode(JSON.stringify(map));
+      entries[nextIdx] = extraPayload;
+    }
+    const bloatedBytes = zipSync(entries);
+    const bloatedSession = ApkgSession.open(bloatedBytes, `bloated-${fixtureName}`, SQL);
+    assert.deepEqual(bloatedSession.inspect().unusedMediaNames, ["orphan-compat-unused.bin"]);
+    const pruned = await bloatedSession.exportPrunedMedia();
+    assert.equal(pruned.removedCount, 1);
+    const stem = fixtureName.replace(/\.apkg$/, "");
+    const bloatedPath = path.join(outDir, `bloated-${stem}.apkg`);
+    const prunedPath = path.join(outDir, `pruned-${stem}.apkg`);
+    fs.writeFileSync(bloatedPath, bloatedBytes);
+    fs.writeFileSync(prunedPath, pruned.bytes);
+    manifest.phase3.prunedMedia.push({
+      fixtureName,
+      format: expectedFormat,
+      bloatedPath,
+      prunedPath,
+      removedName: "orphan-compat-unused.bin",
     });
   }
 

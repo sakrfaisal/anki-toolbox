@@ -16,13 +16,16 @@ import {
   setSelectedFileIndicator,
   setupResponsiveNav,
   setupWindowDropTarget,
+  triggerApkgDownload,
   triggerFileDownload,
+  updateProgressBar,
 } from "../ui/dom.ts";
 import {
   renderPackageErrorCard,
   renderPackageTechnicalDetails,
 } from "../ui/guidance.ts";
 import { setupThemeToggle } from "../ui/theme.ts";
+import { showToast } from "../ui/toast.ts";
 import { ApkgWorkerClient, WorkerClientError } from "../ui/worker-client.ts";
 
 const header = document.getElementById("site-header");
@@ -35,7 +38,9 @@ const trySampleBtn = document.getElementById("try-sample-btn") as HTMLButtonElem
 const clearDeckBtn = document.getElementById("clear-deck-btn") as HTMLButtonElement;
 const inspectorOpenEditorLink = document.getElementById("inspector-open-editor-link") as HTMLAnchorElement | null;
 const inspectorOpenExporterLink = document.getElementById("inspector-open-exporter-link") as HTMLAnchorElement | null;
+const inspectorOpenDiffLink = document.getElementById("inspector-open-diff-link") as HTMLAnchorElement | null;
 const statusBanner = document.getElementById("status-banner") as HTMLParagraphElement;
+const progressBar = document.getElementById("progress-bar") as HTMLElement | null;
 
 const errorCard = document.getElementById("error-card") as HTMLElement;
 
@@ -71,7 +76,12 @@ const cardStatesBar = document.getElementById("card-states-bar") as HTMLDivEleme
 const cardStatesLegend = document.getElementById("card-states-legend") as HTMLUListElement;
 
 const unusedMediaBadge = document.getElementById("unused-media-badge") as HTMLSpanElement;
+const copyUnusedMediaBtn = document.getElementById("copy-unused-media-btn") as HTMLButtonElement | null;
+const pruneUnusedMediaBtn = document.getElementById("prune-unused-media-btn") as HTMLButtonElement | null;
 const unusedMediaSummary = document.getElementById("unused-media-summary") as HTMLParagraphElement;
+const unusedMediaScriptWarning = document.getElementById("unused-media-script-warning") as HTMLParagraphElement | null;
+const unusedMediaFilterWrap = document.getElementById("unused-media-filter-wrap") as HTMLDivElement | null;
+const unusedMediaFilter = document.getElementById("unused-media-filter") as HTMLInputElement | null;
 const unusedMediaList = document.getElementById("unused-media-list") as HTMLUListElement;
 const largestMediaWrap = document.getElementById("largest-media-wrap") as HTMLDivElement;
 const largestMediaTableBody = document.getElementById("largest-media-table-body") as HTMLTableSectionElement;
@@ -90,6 +100,7 @@ setupThemeToggle(themeToggleBtn);
 // Lazy worker client: never loads Web Worker or WASM until a file is chosen.
 const client = new ApkgWorkerClient();
 let currentMissingNames: string[] = [];
+let currentUnusedNames: string[] = [];
 let currentFile: File | null = null;
 let currentInspection: PackageInspection | null = null;
 
@@ -134,6 +145,26 @@ function renderMissingMediaList(): void {
     const li = document.createElement("li");
     li.textContent = name;
     missingMediaList.append(li);
+  }
+}
+
+function renderUnusedMediaList(): void {
+  const filter = (unusedMediaFilter?.value ?? "").trim().toLowerCase();
+  const visible = filter
+    ? currentUnusedNames.filter((name) => name.toLowerCase().includes(filter))
+    : currentUnusedNames.slice(0, 50);
+
+  unusedMediaList.replaceChildren();
+  if (visible.length === 0) {
+    unusedMediaList.hidden = true;
+    return;
+  }
+
+  unusedMediaList.hidden = false;
+  for (const name of visible) {
+    const li = document.createElement("li");
+    li.textContent = name;
+    unusedMediaList.append(li);
   }
 }
 
@@ -363,6 +394,25 @@ function renderInspection(info: PackageInspection): void {
   }
 
   // Unused & largest packaged media
+  currentUnusedNames = [...info.unusedMediaNames];
+  if (unusedMediaFilter) unusedMediaFilter.value = "";
+  if (copyUnusedMediaBtn) copyUnusedMediaBtn.hidden = currentUnusedNames.length === 0;
+  if (pruneUnusedMediaBtn) {
+    pruneUnusedMediaBtn.hidden = currentUnusedNames.length === 0;
+    pruneUnusedMediaBtn.disabled = false;
+    pruneUnusedMediaBtn.textContent =
+      info.unusedMediaTotalBytes > 0
+        ? `Export without unused media (save ${formatBytes(info.unusedMediaTotalBytes)})`
+        : "Export without unused media";
+  }
+  if (unusedMediaScriptWarning) {
+    unusedMediaScriptWarning.hidden =
+      currentUnusedNames.length === 0 || !info.hasDynamicTemplateScripts;
+  }
+  if (unusedMediaFilterWrap) {
+    unusedMediaFilterWrap.hidden = currentUnusedNames.length < 5;
+  }
+
   if (info.unusedMediaNames.length === 0) {
     unusedMediaBadge.className = "pill pill-reviewed";
     unusedMediaBadge.textContent = "0 unused";
@@ -376,14 +426,10 @@ function renderInspection(info: PackageInspection): void {
     unusedMediaBadge.className = "pill pill-readonly";
     unusedMediaBadge.textContent = `${formatCount(info.unusedMediaNames.length, "unused file")}`;
     unusedMediaSummary.textContent =
-      "Packaged media files not referenced by any note field or card template (showing up to 50):";
-    unusedMediaList.replaceChildren();
-    unusedMediaList.hidden = false;
-    for (const name of info.unusedMediaNames.slice(0, 50)) {
-      const li = document.createElement("li");
-      li.textContent = name;
-      unusedMediaList.append(li);
-    }
+      info.unusedMediaNames.length > 50
+        ? `Packaged media files not referenced by any note field or card template (showing 50 of ${info.unusedMediaNames.length}; use filter or Copy list for all):`
+        : "Packaged media files not referenced by any note field or card template:";
+    renderUnusedMediaList();
   }
 
   largestMediaTableBody.replaceChildren();
@@ -453,8 +499,11 @@ function clearInspector(message: string): void {
   currentFile = null;
   currentInspection = null;
   currentMissingNames = [];
+  currentUnusedNames = [];
+  updateProgressBar(progressBar, null);
   setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, null);
   missingMediaFilter.value = "";
+  if (unusedMediaFilter) unusedMediaFilter.value = "";
   errorCard.hidden = true;
   inspectorShell.hidden = true;
   dropHero.closest(".workstation")?.classList.remove("has-package");
@@ -479,10 +528,11 @@ async function inspectFile(file: File): Promise<void> {
   errorCard.replaceChildren();
   inspectorShell.hidden = true;
   trySampleBtn.disabled = true;
+  updateProgressBar(progressBar, 5);
   setStatus(`Inspecting "${file.name}" (${formatBytes(file.size)}) locally…`, "info");
 
   try {
-    const info = await client.open(file);
+    const info = await client.open(file, (ev) => updateProgressBar(progressBar, ev.percent));
     currentFile = file;
     setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, file);
     renderInspection(info);
@@ -503,6 +553,7 @@ async function inspectFile(file: File): Promise<void> {
       file
     );
   } finally {
+    updateProgressBar(progressBar, null);
     trySampleBtn.disabled = false;
   }
 }
@@ -552,16 +603,19 @@ missingMediaFilter.addEventListener("input", () => {
   renderMissingMediaList();
 });
 
+unusedMediaFilter?.addEventListener("input", () => {
+  renderUnusedMediaList();
+});
+
 copyMissingMediaBtn.addEventListener("click", () => {
   if (currentMissingNames.length === 0) return;
   const text = currentMissingNames.join("\n");
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
     void navigator.clipboard.writeText(text).then(
       () => {
-        setStatus(
-          `Copied ${formatCount(currentMissingNames.length, "missing filename")} to clipboard.`,
-          "info"
-        );
+        const msg = `Copied ${formatCount(currentMissingNames.length, "missing filename")} to clipboard.`;
+        setStatus(msg, "info");
+        showToast(msg, { tone: "success" });
       },
       () => {
         setStatus("Clipboard copy blocked by browser permissions.", "error");
@@ -570,6 +624,51 @@ copyMissingMediaBtn.addEventListener("click", () => {
   } else {
     setStatus("Clipboard API is unavailable in this browser context.", "error");
   }
+});
+
+copyUnusedMediaBtn?.addEventListener("click", () => {
+  if (currentUnusedNames.length === 0) return;
+  const text = currentUnusedNames.join("\n");
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    void navigator.clipboard.writeText(text).then(
+      () => {
+        const msg = `Copied ${formatCount(currentUnusedNames.length, "unused filename")} to clipboard.`;
+        setStatus(msg, "info");
+        showToast(msg, { tone: "success" });
+      },
+      () => {
+        setStatus("Clipboard copy blocked by browser permissions.", "error");
+      }
+    );
+  } else {
+    setStatus("Clipboard API is unavailable in this browser context.", "error");
+  }
+});
+
+pruneUnusedMediaBtn?.addEventListener("click", () => {
+  if (!currentInspection || currentUnusedNames.length === 0) return;
+  pruneUnusedMediaBtn.disabled = true;
+  updateProgressBar(progressBar, 25);
+  setStatus(`Removing ${formatCount(currentUnusedNames.length, "unused media file")} locally…`, "info");
+
+  void (async () => {
+    try {
+      const res = await client.exportPrunedMedia(currentUnusedNames, (ev) =>
+        updateProgressBar(progressBar, ev.percent)
+      );
+      triggerApkgDownload(res.bytes, res.fileName);
+      const msg = `Downloaded "${res.fileName}" — removed ${formatCount(res.removedCount, "unused file")} (saved ${formatBytes(res.savedBytes)}).`;
+      setStatus(msg, "info");
+      showToast(msg, { tone: "success" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not prune unused media.";
+      setStatus(msg, "error");
+      showToast(msg, { tone: "error" });
+    } finally {
+      updateProgressBar(progressBar, null);
+      if (pruneUnusedMediaBtn) pruneUnusedMediaBtn.disabled = false;
+    }
+  })();
 });
 
 function escapeMarkdownCell(value: string): string {
@@ -653,7 +752,7 @@ inspectorOpenDuplicatesLink.addEventListener("click", (event) => {
 
 function bindInspectorHandoffLink(
   link: HTMLAnchorElement | null,
-  targetPath: "/anki-deck-editor/" | "/anki-apkg-to-csv/"
+  targetPath: "/anki-deck-editor/" | "/anki-apkg-to-csv/" | "/anki-deck-diff/"
 ): void {
   link?.addEventListener("click", (event) => {
     if (
@@ -678,6 +777,7 @@ function bindInspectorHandoffLink(
 
 bindInspectorHandoffLink(inspectorOpenEditorLink, "/anki-deck-editor/");
 bindInspectorHandoffLink(inspectorOpenExporterLink, "/anki-apkg-to-csv/");
+bindInspectorHandoffLink(inspectorOpenDiffLink, "/anki-deck-diff/");
 
 void consumeHandoffFromLocation().then((file) => {
   if (file) {

@@ -5,6 +5,7 @@ const HANDOFF_DB_NAME = "anki-toolbox-handoff";
 const HANDOFF_DB_VERSION = 1;
 const HANDOFF_STORE_NAME = "pending";
 const HANDOFF_RECORD_KEY = "latest";
+const HANDOFF_PAIR_KEY = "latest-pair";
 const DEFAULT_HANDOFF_MAX_AGE_MS = 5 * 60 * 1000;
 
 interface PendingHandoffRecord {
@@ -12,6 +13,12 @@ interface PendingHandoffRecord {
   type: string;
   lastModified: number;
   bytes: ArrayBuffer;
+  createdAt: number;
+}
+
+interface PendingPairRecord {
+  fileA: PendingHandoffRecord;
+  fileB: PendingHandoffRecord;
   createdAt: number;
 }
 
@@ -62,6 +69,23 @@ function isPendingRecord(value: unknown): value is PendingHandoffRecord {
   );
 }
 
+function isPendingPairRecord(value: unknown): value is PendingPairRecord {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.createdAt === "number" &&
+    isPendingRecord(candidate.fileA) &&
+    isPendingRecord(candidate.fileB)
+  );
+}
+
+function recordToFile(rec: PendingHandoffRecord): File {
+  return new File([rec.bytes], rec.name, {
+    type: rec.type || "application/octet-stream",
+    lastModified: rec.lastModified || Date.now(),
+  });
+}
+
 /**
  * Persists a chosen .apkg File locally in IndexedDB for immediate cross-page handoff.
  */
@@ -108,6 +132,66 @@ export async function savePendingDeckHandoff(file: File): Promise<boolean> {
 }
 
 /**
+ * Persists a before/after pair of .apkg Files locally in IndexedDB for Deck Diff handoff.
+ */
+export async function savePendingDeckPairHandoff(
+  fileA: File,
+  fileB: File
+): Promise<boolean> {
+  let bytesA: ArrayBuffer;
+  let bytesB: ArrayBuffer;
+  try {
+    [bytesA, bytesB] = await Promise.all([fileA.arrayBuffer(), fileB.arrayBuffer()]);
+  } catch {
+    return false;
+  }
+
+  const db = await openHandoffDb();
+  if (!db) return false;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDOFF_STORE_NAME, "readwrite");
+      const store = tx.objectStore(HANDOFF_STORE_NAME);
+      const now = Date.now();
+      const record: PendingPairRecord = {
+        fileA: {
+          name: fileA.name,
+          type: fileA.type,
+          lastModified: fileA.lastModified,
+          bytes: bytesA,
+          createdAt: now,
+        },
+        fileB: {
+          name: fileB.name,
+          type: fileB.type,
+          lastModified: fileB.lastModified,
+          bytes: bytesB,
+          createdAt: now,
+        },
+        createdAt: now,
+      };
+      store.put(record, HANDOFF_PAIR_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+/**
  * Reads and removes the pending local deck handoff from IndexedDB.
  */
 export async function consumePendingDeckHandoff(
@@ -127,16 +211,59 @@ export async function consumePendingDeckHandoff(
         const raw = getReq.result as unknown;
         store.delete(HANDOFF_RECORD_KEY);
         if (isPendingRecord(raw) && Date.now() - raw.createdAt <= maxAgeMs) {
-          resolvedFile = new File([raw.bytes], raw.name, {
-            type: raw.type || "application/octet-stream",
-            lastModified: raw.lastModified || Date.now(),
-          });
+          resolvedFile = recordToFile(raw);
         }
       };
 
       tx.oncomplete = () => {
         db.close();
         resolve(resolvedFile);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * Reads and removes a pending pair handoff from IndexedDB.
+ */
+export async function consumePendingDeckPairHandoff(
+  maxAgeMs = DEFAULT_HANDOFF_MAX_AGE_MS
+): Promise<{ fileA: File; fileB: File } | null> {
+  const db = await openHandoffDb();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(HANDOFF_STORE_NAME, "readwrite");
+      const store = tx.objectStore(HANDOFF_STORE_NAME);
+      const getReq = store.get(HANDOFF_PAIR_KEY);
+      let resolvedPair: { fileA: File; fileB: File } | null = null;
+
+      getReq.onsuccess = () => {
+        const raw = getReq.result as unknown;
+        store.delete(HANDOFF_PAIR_KEY);
+        if (isPendingPairRecord(raw) && Date.now() - raw.createdAt <= maxAgeMs) {
+          resolvedPair = {
+            fileA: recordToFile(raw.fileA),
+            fileB: recordToFile(raw.fileB),
+          };
+        }
+      };
+
+      tx.oncomplete = () => {
+        db.close();
+        resolve(resolvedPair);
       };
       tx.onerror = () => {
         db.close();
@@ -169,4 +296,25 @@ export async function consumeHandoffFromLocation(): Promise<File | null> {
     window.location.hash;
   window.history.replaceState(null, "", cleanUrl);
   return consumePendingDeckHandoff();
+}
+
+/**
+ * Checks `?handoff=pair` in the URL; only opens IndexedDB when present.
+ */
+export async function consumePairHandoffFromLocation(): Promise<{
+  fileA: File;
+  fileB: File;
+} | null> {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("handoff") !== "pair") {
+    return null;
+  }
+  params.delete("handoff");
+  const remaining = params.toString();
+  const cleanUrl =
+    window.location.pathname +
+    (remaining ? `?${remaining}` : "") +
+    window.location.hash;
+  window.history.replaceState(null, "", cleanUrl);
+  return consumePendingDeckPairHandoff();
 }

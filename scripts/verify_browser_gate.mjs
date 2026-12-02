@@ -3,7 +3,12 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { unzipSync, zipSync } from "fflate";
 import { chromium, webkit } from "playwright";
+import { zstdRawFrame } from "../src/engine/apkg-engine.ts";
+import { PACKAGE_LIMITS } from "../src/engine/limits.ts";
+import { decodeMediaEntries, encodeMediaEntries } from "../src/engine/protobuf.ts";
+import { decompressZstdToBytes } from "../src/engine/zstd.ts";
 
 const root = path.resolve(import.meta.dirname, "..");
 const fixturesDir = path.join(root, "fixtures");
@@ -353,6 +358,56 @@ async function testEditorDesktopAndKeyboard(browser, tmpDownloads) {
   await page.click("#replace-confirm-btn");
   await page.waitForSelector("#editor-shell", { state: "hidden" });
 
+  // Phase 3 Editor checks: RTL dir="auto", Tag Editor, Bulk Tags, IndexedDB draft recovery, Pair Handoff to Diff
+  await page.setInputFiles("#apkg-file", path.join(fixturesDir, "m1-modern.apkg"));
+  await page.waitForSelector("#editor-shell:not([hidden])");
+  await page.waitForSelector("#note-fields-container textarea");
+  const allAutoDir = await page.evaluate(() =>
+    Array.from(document.querySelectorAll("#note-fields-container textarea")).every(
+      (ta) => ta.getAttribute("dir") === "auto"
+    )
+  );
+  assert.equal(allAutoDir, true, "All field textareas must set dir='auto'");
+
+  await page.fill("#note-tag-input", "browser-tag-test");
+  await page.click("#note-tag-add-btn");
+  await page.waitForFunction(() =>
+    document.getElementById("note-tags-list")?.textContent?.includes("browser-tag-test")
+  );
+
+  await page.click("#open-bulk-tags-btn");
+  await page.waitForSelector("#bulk-tags-dialog[open]");
+  await page.selectOption("#bulk-tag-action", "add");
+  await page.fill("#bulk-tag-input", "bulk-browser-tag");
+  await page.click("#bulk-tags-preview-btn");
+  await page.waitForFunction(() => !(document.getElementById("bulk-tags-apply-btn")?.hasAttribute("disabled")));
+  await page.click("#bulk-tags-apply-btn");
+  await page.waitForSelector("#bulk-tags-dialog", { state: "hidden" });
+
+  // Wait for debounced IndexedDB auto-save, reload, reopen same deck, and restore drafts
+  await page.waitForTimeout(950);
+  await page.reload({ waitUntil: "networkidle" });
+  await page.setInputFiles("#apkg-file", path.join(fixturesDir, "m1-modern.apkg"));
+  await page.waitForSelector("#draft-recovery-banner:not([hidden])");
+  await page.click("#restore-drafts-btn");
+  await page.waitForSelector("#draft-recovery-banner", { state: "hidden" });
+  await page.waitForFunction(() => {
+    const title = document.getElementById("batch-status-title")?.textContent || "";
+    return title !== "" && title !== "No unsaved edits";
+  });
+
+  // Hand off edited deck pair directly to Deck Diff
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === "/anki-deck-diff/"),
+    page.click("#editor-compare-diff-btn"),
+  ]);
+  await page.waitForSelector("#diff-results-shell:not([hidden])");
+  await page.waitForFunction(() => {
+    const tagsText = document.getElementById("diff-stat-tags")?.textContent || "";
+    const cards = document.querySelectorAll("#diff-entries-list .diff-entry-card").length;
+    return /\d+\s+tag-only update/.test(tagsText) && !tagsText.startsWith("0 ") && cards >= 1;
+  });
+
   assert.deepEqual(guards.externalRequests, []);
   assert.deepEqual(guards.nonGetRequests, []);
   assert.deepEqual(guards.pageErrors, []);
@@ -466,6 +521,43 @@ async function testInspectorDesktopAndCorrupt(browser, tmpDownloads) {
   await auditMdDownload.saveAs(auditMdPath);
   const auditMdText = fs.readFileSync(auditMdPath, "utf8");
   assert.ok(auditMdText.includes("# Anki Deck Audit Report:"));
+
+  assert.equal(await page.locator("#inspector-open-diff-link").count(), 1);
+
+  // Inspect package with unused media -> filter & prune unused media download
+  {
+    const origModern = new Uint8Array(fs.readFileSync(path.join(fixturesDir, "modern-fsrs.apkg")));
+    const entries = unzipSync(origModern);
+    const idxBytes = decompressZstdToBytes(entries.media, PACKAGE_LIMITS.maxMediaIndexBytes, "media");
+    const mediaList = decodeMediaEntries(idxBytes);
+    for (let k = 0; k < 5; k++) {
+      const payload = new TextEncoder().encode(`orphan-ui-unused-media-payload-${k}`);
+      const nextIdx = String(mediaList.length);
+      mediaList.push({ name: `orphan-ui-${k}.bin`, size: payload.byteLength });
+      entries[nextIdx] = zstdRawFrame(payload);
+    }
+    entries.media = zstdRawFrame(encodeMediaEntries(mediaList));
+    const bloatedBytes = zipSync(entries);
+    const bloatedPath = path.join(tmpDownloads, "bloated-inspector-test.apkg");
+    fs.writeFileSync(bloatedPath, bloatedBytes);
+
+    await page.setInputFiles("#apkg-file", bloatedPath);
+    await page.waitForSelector("#unused-media-filter-wrap:not([hidden])");
+    await page.waitForSelector("#prune-unused-media-btn:not([hidden])");
+    await page.fill("#unused-media-filter", "orphan-ui-3");
+    await page.waitForFunction(() => {
+      const items = Array.from(document.querySelectorAll("#unused-media-list li")).map((li) => li.textContent || "");
+      return items.length === 1 && items[0].includes("orphan-ui-3.bin");
+    });
+    const [prunedDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      page.click("#prune-unused-media-btn"),
+    ]);
+    const prunedPath = path.join(tmpDownloads, prunedDownload.suggestedFilename());
+    await prunedDownload.saveAs(prunedPath);
+    const prunedSize = fs.statSync(prunedPath).size;
+    assert.ok(prunedSize > 0 && prunedSize < bloatedBytes.byteLength, "Expected smaller pruned .apkg download");
+  }
 
   // Inspect corrupt package -> actionable guidance + collapsible technical error code
   await page.setInputFiles("#apkg-file", path.join(fixturesDir, "corrupt-not-zip.apkg"));
@@ -599,6 +691,23 @@ async function testExporterPage(browser, tmpDownloads) {
   assert.equal(csvBuf[1], 0xbb);
   assert.equal(csvBuf[2], 0xbf);
   assert.ok(csvBuf.toString("utf8").includes("komorebi"));
+
+  await page.fill("#exp-search-input", "komorebi");
+  await page.waitForFunction(() => document.querySelectorAll("#preview-table-body tr").length === 1);
+  await page.fill("#exp-search-input", "");
+  await page.waitForFunction(() => document.querySelectorAll("#preview-table-body tr").length === 8);
+
+  await page.check("#opt-anki-headers");
+  const [ankiHeaderDownload] = await Promise.all([
+    page.waitForEvent("download"),
+    page.click("#download-table-btn"),
+  ]);
+  const ankiCsvPath = path.join(tmpDownloads, `anki-headers-${ankiHeaderDownload.suggestedFilename()}`);
+  await ankiHeaderDownload.saveAs(ankiCsvPath);
+  const ankiCsvText = fs.readFileSync(ankiCsvPath, "utf8");
+  assert.ok(ankiCsvText.includes("#separator:comma"), "Expected #separator:comma Anki import header");
+  await page.uncheck("#opt-anki-headers");
+  assert.equal(await page.locator("#exp-open-diff-btn").count(), 1);
 
   await page.selectOption("#export-format", "json");
   await page.waitForFunction(() =>

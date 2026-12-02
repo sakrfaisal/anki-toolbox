@@ -3,7 +3,7 @@ import type {
   PackageInspection,
   TableExportFormat,
   TableExportOptions,
-  TableExportResult,
+  TablePreviewResult,
 } from "../engine/types.ts";
 import {
   consumeHandoffFromLocation,
@@ -19,12 +19,14 @@ import {
   setupResponsiveNav,
   setupWindowDropTarget,
   triggerFileDownload,
+  updateProgressBar,
 } from "../ui/dom.ts";
 import {
   renderPackageErrorCard,
   renderPackageTechnicalDetails,
 } from "../ui/guidance.ts";
 import { setupThemeToggle } from "../ui/theme.ts";
+import { showToast } from "../ui/toast.ts";
 import { ApkgWorkerClient, WorkerClientError } from "../ui/worker-client.ts";
 
 const header = document.getElementById("site-header");
@@ -36,6 +38,7 @@ const filePickerCta = document.getElementById("file-picker-cta") as HTMLSpanElem
 const trySampleBtn = document.getElementById("try-sample-btn") as HTMLButtonElement;
 const clearDeckBtn = document.getElementById("clear-deck-btn") as HTMLButtonElement;
 const statusBanner = document.getElementById("status-banner") as HTMLParagraphElement;
+const progressBar = document.getElementById("progress-bar") as HTMLElement | null;
 
 const errorCard = document.getElementById("error-card") as HTMLElement;
 
@@ -46,8 +49,10 @@ const expFileMeta = document.getElementById("exp-file-meta") as HTMLSpanElement;
 const exporterTechDetails = document.getElementById("exporter-tech-details") as HTMLDetailsElement | null;
 
 const formatSelect = document.getElementById("export-format") as HTMLSelectElement;
+const searchInput = document.getElementById("exp-search-input") as HTMLInputElement | null;
 const deckFilterSelect = document.getElementById("exp-deck-filter") as HTMLSelectElement;
 const notetypeFilterSelect = document.getElementById("exp-notetype-filter") as HTMLSelectElement;
+const columnModeSelect = document.getElementById("exp-column-mode") as HTMLSelectElement | null;
 const optStripHtml = document.getElementById("opt-strip-html") as HTMLInputElement;
 const optIncludeTags = document.getElementById("opt-include-tags") as HTMLInputElement;
 const optIncludeDeck = document.getElementById("opt-include-deck") as HTMLInputElement;
@@ -55,10 +60,16 @@ const optIncludeNotetype = document.getElementById("opt-include-notetype") as HT
 const optIncludeStudy = document.getElementById("opt-include-study") as HTMLInputElement;
 const optUtf8Bom = document.getElementById("opt-utf8-bom") as HTMLInputElement;
 const optUtf8BomWrap = document.getElementById("opt-utf8-bom-wrap") as HTMLLabelElement;
+const optAnkiHeaders = document.getElementById("opt-anki-headers") as HTMLInputElement | null;
+const optAnkiHeadersWrap = document.getElementById("opt-anki-headers-wrap") as HTMLLabelElement | null;
+const columnsWrap = document.getElementById("exp-columns-wrap") as HTMLDetailsElement | null;
+const columnsList = document.getElementById("exp-columns-list") as HTMLDivElement | null;
 
 const downloadTableBtn = document.getElementById("download-table-btn") as HTMLButtonElement;
+const copyTableBtn = document.getElementById("copy-table-btn") as HTMLButtonElement | null;
 const openEditorBtn = document.getElementById("exp-open-editor-btn") as HTMLButtonElement;
 const openInspectorBtn = document.getElementById("exp-open-inspector-btn") as HTMLButtonElement;
+const openDiffBtn = document.getElementById("exp-open-diff-btn") as HTMLButtonElement | null;
 
 const previewSummary = document.getElementById("preview-summary") as HTMLSpanElement;
 const previewEmptyMsg = document.getElementById("preview-empty-msg") as HTMLParagraphElement;
@@ -74,10 +85,12 @@ const client = new ApkgWorkerClient();
 
 let currentFile: File | null = null;
 let currentInspection: PackageInspection | null = null;
-let latestResult: TableExportResult | null = null;
+let latestPreview: TablePreviewResult | null = null;
+let excludedColumns = new Set<string>();
 let busy = false;
 let openSeq = 0;
 let exportSeq = 0;
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 function setStatus(message: string, tone: "info" | "error" = "info"): void {
   statusBanner.textContent = message;
@@ -97,17 +110,30 @@ function formatLabel(format: TableExportFormat): string {
   }
 }
 
-function currentOptions(): TableExportOptions {
+function currentOptions(includeColumnSelection = true): TableExportOptions {
+  const fmt = (formatSelect.value as TableExportFormat) || "csv";
+  const supportsAnkiHeaders = fmt === "csv" || fmt === "tsv";
+  let selectedColumns: string[] | undefined;
+  if (includeColumnSelection && latestPreview && excludedColumns.size > 0) {
+    const active = latestPreview.allColumnNames.filter((c) => !excludedColumns.has(c));
+    if (active.length > 0 && active.length < latestPreview.allColumnNames.length) {
+      selectedColumns = active;
+    }
+  }
   return {
-    format: (formatSelect.value as TableExportFormat) || "csv",
+    format: fmt,
+    query: searchInput?.value.trim() || undefined,
     deckFilter: deckFilterSelect.value || undefined,
     notetypeFilter: notetypeFilterSelect.value || undefined,
+    columnMode: (columnModeSelect?.value as "positional" | "union") || "positional",
     stripHtml: optStripHtml.checked,
     includeTags: optIncludeTags.checked,
     includeDeck: optIncludeDeck.checked,
     includeNotetype: optIncludeNotetype.checked,
     includeStudyState: optIncludeStudy.checked,
     utf8Bom: optUtf8Bom.checked,
+    ankiImportHeaders: supportsAnkiHeaders && Boolean(optAnkiHeaders?.checked),
+    selectedColumns,
   };
 }
 
@@ -118,18 +144,61 @@ function updateControlsState(): void {
 
   optUtf8Bom.disabled = !supportsBom || busy;
   optUtf8BomWrap.hidden = !supportsBom;
+  if (optAnkiHeaders) optAnkiHeaders.disabled = !supportsBom || busy;
+  if (optAnkiHeadersWrap) optAnkiHeadersWrap.hidden = !supportsBom;
 
   trySampleBtn.disabled = busy;
   clearDeckBtn.hidden = !hasDeck;
   clearDeckBtn.disabled = !hasDeck || busy;
   openEditorBtn.disabled = busy || !currentFile;
   openInspectorBtn.disabled = busy || !currentFile;
-  downloadTableBtn.disabled = busy || !hasDeck || !latestResult;
+  if (openDiffBtn) openDiffBtn.disabled = busy || !currentFile;
+  downloadTableBtn.disabled = busy || !hasDeck || !latestPreview || latestPreview.rowCount === 0;
+  if (copyTableBtn) {
+    copyTableBtn.disabled = busy || !hasDeck || !latestPreview || latestPreview.rowCount === 0;
+  }
 
-  if (latestResult) {
-    downloadTableBtn.textContent = `Download ${formatLabel(fmt)} (${formatCount(latestResult.rowCount, "note")})`;
+  if (latestPreview) {
+    downloadTableBtn.textContent = `Download ${formatLabel(fmt)} (${formatCount(latestPreview.rowCount, "note")})`;
   } else {
     downloadTableBtn.textContent = `Download ${formatLabel(fmt)}`;
+  }
+}
+
+function renderColumnCheckboxes(allColumnNames: readonly string[]): void {
+  if (!columnsWrap || !columnsList) return;
+  if (allColumnNames.length === 0) {
+    columnsWrap.hidden = true;
+    columnsList.replaceChildren();
+    return;
+  }
+  columnsWrap.hidden = false;
+  columnsList.replaceChildren();
+
+  for (const colName of allColumnNames) {
+    const label = document.createElement("label");
+    label.className = "toggle-check";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = !excludedColumns.has(colName);
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        excludedColumns.delete(colName);
+      } else {
+        const remainingCount = allColumnNames.filter((c) => !excludedColumns.has(c) && c !== colName).length;
+        if (remainingCount === 0) {
+          cb.checked = true;
+          showToast("At least one column must remain selected.", { tone: "error" });
+          return;
+        }
+        excludedColumns.add(colName);
+      }
+      void refreshExportPreview();
+    });
+    const span = document.createElement("span");
+    span.textContent = colName;
+    label.append(cb, span);
+    columnsList.append(label);
   }
 }
 
@@ -159,7 +228,7 @@ function renderFilters(info: PackageInspection): void {
   }
 }
 
-function renderPreviewTable(result: TableExportResult): void {
+function renderPreviewTable(result: TablePreviewResult): void {
   previewTableHead.replaceChildren();
   previewTableBody.replaceChildren();
 
@@ -167,7 +236,9 @@ function renderPreviewTable(result: TableExportResult): void {
   previewSummary.textContent =
     result.rowCount === 0
       ? "0 matching notes"
-      : `Showing ${shownCount} of ${formatCount(result.rowCount, "note")} · ${formatCount(result.columnNames.length, "column")} · ${formatBytes(result.bytes.byteLength)}`;
+      : `Showing ${shownCount} of ${formatCount(result.rowCount, "note")} · ${formatCount(result.columnNames.length, "column")}`;
+
+  renderColumnCheckboxes(result.allColumnNames);
 
   if (result.rowCount === 0) {
     previewEmptyMsg.hidden = false;
@@ -195,11 +266,13 @@ function renderPreviewTable(result: TableExportResult): void {
       if (i === 0) {
         const th = document.createElement("th");
         th.scope = "row";
+        th.dir = "auto";
         th.textContent = val || "—";
         tr.append(th);
       } else {
         const td = document.createElement("td");
         td.dataset.label = colName;
+        td.dir = "auto";
         td.textContent = val || "—";
         tr.append(td);
       }
@@ -211,13 +284,11 @@ function renderPreviewTable(result: TableExportResult): void {
 async function refreshExportPreview(): Promise<void> {
   if (!currentInspection) return;
   const seq = ++exportSeq;
-  latestResult = null;
-  updateControlsState();
 
   try {
-    const result = await client.exportTable(currentOptions());
+    const result = await client.previewTable(currentOptions(true));
     if (seq !== exportSeq) return;
-    latestResult = result;
+    latestPreview = result;
     renderPreviewTable(result);
   } catch (err) {
     if (seq !== exportSeq) return;
@@ -234,18 +305,26 @@ async function refreshExportPreview(): Promise<void> {
 function clearExporter(message = ""): void {
   openSeq++;
   exportSeq++;
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
   client.terminate();
   currentFile = null;
   currentInspection = null;
-  latestResult = null;
+  latestPreview = null;
+  excludedColumns.clear();
   busy = false;
+  updateProgressBar(progressBar, null);
   setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, null);
+  if (searchInput) searchInput.value = "";
   errorCard.hidden = true;
   errorCard.replaceChildren();
   exporterShell.hidden = true;
   dropHero.closest(".workstation")?.classList.remove("has-package");
   previewTableHead.replaceChildren();
   previewTableBody.replaceChildren();
+  if (columnsWrap) columnsWrap.hidden = true;
   updateControlsState();
   setStatus(message, "info");
 }
@@ -253,7 +332,7 @@ function clearExporter(message = ""): void {
 function showError(code: string, message: string, file?: File): void {
   currentFile = null;
   currentInspection = null;
-  latestResult = null;
+  latestPreview = null;
   exporterShell.hidden = true;
   dropHero.closest(".workstation")?.classList.remove("has-package");
   renderPackageErrorCard(errorCard, code, message, {
@@ -286,16 +365,21 @@ async function openDeckFile(file: File): Promise<void> {
   client.terminate();
   currentFile = null;
   currentInspection = null;
-  latestResult = null;
+  latestPreview = null;
+  excludedColumns.clear();
+  if (searchInput) searchInput.value = "";
   errorCard.hidden = true;
   errorCard.replaceChildren();
   exporterShell.hidden = true;
   busy = true;
+  updateProgressBar(progressBar, 5);
   updateControlsState();
   setStatus(`Loading "${file.name}" (${formatBytes(file.size)}) locally…`, "info");
 
   try {
-    const info = await client.open(file);
+    const info = await client.open(file, (ev) => {
+      if (seq === openSeq) updateProgressBar(progressBar, ev.percent);
+    });
     if (seq !== openSeq) return;
 
     currentFile = file;
@@ -335,6 +419,7 @@ async function openDeckFile(file: File): Promise<void> {
     );
   } finally {
     if (seq === openSeq) {
+      updateProgressBar(progressBar, null);
       busy = false;
       updateControlsState();
     }
@@ -361,7 +446,9 @@ function triggerSampleLoad(): void {
   })();
 }
 
-async function handoffTo(targetPath: "/anki-deck-editor/" | "/anki-deck-inspector/"): Promise<void> {
+async function handoffTo(
+  targetPath: "/anki-deck-editor/" | "/anki-deck-inspector/" | "/anki-deck-diff/"
+): Promise<void> {
   if (!currentFile || busy) return;
   busy = true;
   updateControlsState();
@@ -398,29 +485,82 @@ clearDeckBtn.addEventListener("click", () => {
   clearExporter("Cleared deck. Drop or choose another .apkg file anytime.");
 });
 
+searchInput?.addEventListener("input", () => {
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    void refreshExportPreview();
+  }, 150);
+});
+
 for (const el of [
   formatSelect,
   deckFilterSelect,
   notetypeFilterSelect,
+  columnModeSelect,
   optStripHtml,
   optIncludeTags,
   optIncludeDeck,
   optIncludeNotetype,
   optIncludeStudy,
   optUtf8Bom,
+  optAnkiHeaders,
 ]) {
-  el.addEventListener("change", () => {
+  el?.addEventListener("change", () => {
     void refreshExportPreview();
   });
 }
 
 downloadTableBtn.addEventListener("click", () => {
-  if (!latestResult || busy) return;
-  triggerFileDownload(latestResult.bytes, latestResult.fileName, latestResult.mimeType);
-  setStatus(
-    `Downloaded "${latestResult.fileName}" (${formatCount(latestResult.rowCount, "note")}).`,
-    "info"
-  );
+  if (!currentInspection || busy) return;
+  busy = true;
+  updateControlsState();
+  void (async () => {
+    try {
+      const result = await client.exportTable(currentOptions(true));
+      triggerFileDownload(result.bytes, result.fileName, result.mimeType);
+      const msg = `Downloaded "${result.fileName}" (${formatCount(result.rowCount, "note")}).`;
+      setStatus(msg, "info");
+      showToast(msg, { tone: "success" });
+    } catch (err) {
+      setStatus(
+        err instanceof Error ? err.message : "Could not generate table download.",
+        "error"
+      );
+    } finally {
+      busy = false;
+      updateControlsState();
+    }
+  })();
+});
+
+copyTableBtn?.addEventListener("click", () => {
+  if (!currentInspection || busy) return;
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+    setStatus("Clipboard API is unavailable in this browser context.", "error");
+    return;
+  }
+  busy = true;
+  updateControlsState();
+  void (async () => {
+    try {
+      const opts = currentOptions(true);
+      opts.format = "tsv";
+      opts.utf8Bom = false;
+      opts.ankiImportHeaders = false;
+      const result = await client.exportTable(opts);
+      const text = new TextDecoder("utf-8").decode(result.bytes);
+      await navigator.clipboard.writeText(text);
+      const msg = `Copied ${formatCount(result.rowCount, "row")} (TSV) to clipboard.`;
+      setStatus(msg, "info");
+      showToast(msg, { tone: "success" });
+    } catch {
+      setStatus("Could not copy table to clipboard.", "error");
+    } finally {
+      busy = false;
+      updateControlsState();
+    }
+  })();
 });
 
 openEditorBtn.addEventListener("click", () => {
@@ -429,6 +569,10 @@ openEditorBtn.addEventListener("click", () => {
 
 openInspectorBtn.addEventListener("click", () => {
   void handoffTo("/anki-deck-inspector/");
+});
+
+openDiffBtn?.addEventListener("click", () => {
+  void handoffTo("/anki-deck-diff/");
 });
 
 void consumeHandoffFromLocation().then((file) => {
