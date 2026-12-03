@@ -269,12 +269,12 @@ const NAV_ITEMS: { href: string; label: string }[] = [
 ];
 
 const FOOTER_CAPTIONS: Record<string, string> = {
-  "/": "Anki Toolbox — client-side <code>.apkg</code> tools",
-  "/anki-deck-editor/": "Anki Toolbox — client-side <code>.apkg</code> editor",
-  "/anki-deck-inspector/": "Anki Toolbox — client-side <code>.apkg</code> inspector",
-  "/anki-apkg-to-csv/": "Anki Toolbox — client-side <code>.apkg</code> to CSV converter",
-  "/anki-deck-diff/": "Anki Toolbox — client-side <code>.apkg</code> diff tool",
-  "/404.html": "Anki Toolbox — client-side <code>.apkg</code> tools",
+  "/": "client-side <code>.apkg</code> tools",
+  "/anki-deck-editor/": "client-side <code>.apkg</code> editor",
+  "/anki-deck-inspector/": "client-side <code>.apkg</code> inspector",
+  "/anki-apkg-to-csv/": "client-side <code>.apkg</code> to CSV converter",
+  "/anki-deck-diff/": "client-side <code>.apkg</code> diff tool",
+  "/404.html": "client-side <code>.apkg</code> tools",
 };
 
 function resolveRouteFromPath(rawPath: string): string {
@@ -287,29 +287,32 @@ function resolveRouteFromPath(rawPath: string): string {
 const HEAD_THEME_SNIPPET = `<script>
       try {
         var s = localStorage.getItem("anki-toolbox-color-scheme");
-        if (s === "light" || s === "dark") {
-          document.querySelector('meta[name="color-scheme"]').content = s;
-        }
+        var content = s === "light" || s === "dark" ? s : s === "auto" ? "light dark" : "dark";
+        document.querySelector('meta[name="color-scheme"]').content = content;
       } catch (e) {}
     </script>`;
 
 function buildSharedHeader(activeRoute: string): string {
   const navLinks = NAV_ITEMS.map((item) => {
     const current = item.href === activeRoute ? ' aria-current="page"' : "";
-    return `            <li><a href="${item.href}"${current}>${item.label}</a></li>`;
+    return `            <li><a href="${item.href}"${current}><span class="nav-led" aria-hidden="true"></span>${item.label}</a></li>`;
   }).join("\n");
 
   return `<header class="masthead" id="site-header">
       <div class="header-inner">
         <a class="brand" href="/">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <span>Anki Toolbox</span>
+          <svg class="brand-mark" width="36" height="36" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <rect class="bm-tile" x="0.5" y="0.5" width="35" height="35" rx="9" fill="#151C24" stroke="#242F3D"/>
+            <path class="bm-shine" d="M6 6.4h24" stroke="#FFFFFF" stroke-opacity=".08"/>
+            <path class="bm-layer-back" d="M18 15.1 26.9 20.1 18 25.1 9.1 20.1 18 15.1Z" fill="#070C11" stroke="#2A3644" stroke-width=".9" stroke-linejoin="round"/>
+            <path class="bm-layer-mid" d="M18 10.4 26.9 15.4 18 20.4 9.1 15.4 18 10.4Z" fill="#0C1319" stroke="#2E3B4A" stroke-width=".9" stroke-linejoin="round"/>
+            <path class="bm-facet-left" d="M9.1 15.4 18 20.4 18 10.4 9.1 15.4Z" fill="#EEF2F6"/>
+            <path class="bm-facet-right" d="M26.9 15.4 18 20.4 18 10.4 26.9 15.4Z" fill="#38BDF8"/>
+            <path class="bm-seam" d="M18 10.4 18 20.4" stroke="#0E1319" stroke-width="1.2"/>
+            <path class="bm-spark" d="M26.4 7.3l.6 1.95 1.95.6-1.95.6-.6 1.95-.6-1.95-1.95-.6 1.95-.6.6-1.95Z" fill="#EEF2F6"/>
+          </svg>
+          <span class="brand-name">Anki <span>Toolbox</span></span>
         </a>
-
-        <div class="privacy">
-          <span class="privacy-dot" aria-hidden="true"></span>
-          <span>Processing stays on your device</span>
-        </div>
 
         <nav class="site-nav" aria-label="Primary">
           <button
@@ -327,48 +330,55 @@ ${navLinks}
           </ul>
         </nav>
 
-        <div class="theme-menu-wrap">
-          <button
-            id="theme-toggle"
-            class="theme-toggle"
-            type="button"
-            popovertarget="theme-menu"
-            popovertargetaction="toggle"
-            aria-controls="theme-menu"
-            aria-haspopup="menu"
-            aria-expanded="false"
-            aria-label="Theme: Auto"
-            title="Theme"
-          >
-            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
-            </svg>
-            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
-            </svg>
-          </button>
-          <div id="theme-menu" class="theme-menu" role="menu" popover="auto" aria-label="Color theme">
-            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="dark" aria-checked="false">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <div class="header-right">
+          <div class="privacy">
+            <span class="privacy-dot" aria-hidden="true"></span>
+            <span>On-Device WASM · <b>0 B</b></span>
+          </div>
+
+          <div class="theme-menu-wrap">
+            <button
+              id="theme-toggle"
+              class="theme-toggle"
+              type="button"
+              popovertarget="theme-menu"
+              popovertargetaction="toggle"
+              aria-controls="theme-menu"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-label="Theme: Dark Mode"
+              title="Theme"
+            >
+              <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
               </svg>
-              <span>Dark Mode</span>
-            </button>
-            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="light" aria-checked="false">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" />
                 <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
               </svg>
-              <span>Light Mode</span>
             </button>
-            <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="auto" aria-checked="true">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2" y="3" width="20" height="14" rx="2" />
-                <path d="M8 21h8M12 17v4" />
-              </svg>
-              <span>Auto</span>
-            </button>
+            <div id="theme-menu" class="theme-menu" role="menu" popover="auto" aria-label="Color theme">
+              <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="dark" aria-checked="true">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+                </svg>
+                <span>Dark Mode</span>
+              </button>
+              <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="light" aria-checked="false">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+                </svg>
+                <span>Light Mode</span>
+              </button>
+              <button type="button" class="theme-option" role="menuitemradio" data-theme-choice="auto" aria-checked="false">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="3" width="20" height="14" rx="2" />
+                  <path d="M8 21h8M12 17v4" />
+                </svg>
+                <span>Auto</span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -383,10 +393,24 @@ function buildSharedFooter(activeRoute: string): string {
   }).join("\n");
 
   return `<footer class="site-footer">
-      <span>${caption}</span>
-      <nav class="footer-links" aria-label="Footer">
+      <div class="foot-main">
+        <div class="foot-brand">
+          <svg class="foot-mark" width="22" height="22" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <rect class="fm-tile" x="0.5" y="0.5" width="35" height="35" rx="9" fill="#151C24" stroke="#242F3D"/>
+            <path class="fm-layer-back" d="M18 15.1 26.9 20.1 18 25.1 9.1 20.1 18 15.1Z" fill="#070C11" stroke="#2A3644" stroke-width=".9" stroke-linejoin="round"/>
+            <path class="fm-layer-mid" d="M18 10.4 26.9 15.4 18 20.4 9.1 15.4 18 10.4Z" fill="#0C1319" stroke="#2E3B4A" stroke-width=".9" stroke-linejoin="round"/>
+            <path class="fm-facet-left" d="M9.1 15.4 18 20.4 18 10.4 9.1 15.4Z" fill="#EEF2F6"/>
+            <path class="fm-facet-right" d="M26.9 15.4 18 20.4 18 10.4 26.9 15.4Z" fill="#38BDF8"/>
+            <path class="fm-seam" d="M18 10.4 18 20.4" stroke="#0E1319" stroke-width="1.2"/>
+          </svg>
+          <span class="fn">Anki Toolbox</span>
+          <span class="fs">${caption}</span>
+        </div>
+        <nav class="footer-links" aria-label="Footer">
 ${links}
-      </nav>
+        </nav>
+        <span class="foot-ver">works with Anki 23.10+</span>
+      </div>
     </footer>`;
 }
 

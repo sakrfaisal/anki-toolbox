@@ -13,19 +13,18 @@ function getSystemScheme(): ThemeScheme {
 function readStoredChoice(): ThemeChoice {
   try {
     const val = localStorage.getItem(THEME_STORAGE_KEY);
-    return val === "light" || val === "dark" ? val : "auto";
+    if (val === "light" || val === "dark" || val === "auto") {
+      return val;
+    }
+    return "dark";
   } catch {
-    return "auto";
+    return "dark";
   }
 }
 
 function writeStoredChoice(choice: ThemeChoice): void {
   try {
-    if (choice === "auto") {
-      localStorage.removeItem(THEME_STORAGE_KEY);
-    } else {
-      localStorage.setItem(THEME_STORAGE_KEY, choice);
-    }
+    localStorage.setItem(THEME_STORAGE_KEY, choice);
   } catch {
     // Ignore storage errors (e.g., private browsing restrictions)
   }

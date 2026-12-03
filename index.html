@@ -19,262 +19,486 @@
 
     <!-- @include:header -->
 
-    <main class="workstation" id="main-content" tabindex="-1">
-      <section class="library-hero" id="hub-hero" aria-labelledby="hub-heading">
-        <div class="hero-content">
-          <h1 id="hub-heading">Fix and inspect<br class="hero-break" /> Anki decks locally.</h1>
-          <p class="subtitle">
-            Drop any deck to see what's inside first—then fix a note, check missing media, or export clean data right in your browser.
-          </p>
-          <div class="hero-actions">
-            <button type="button" id="hero-choose-file-btn" class="button button-lime">Choose an .apkg deck</button>
-            <button type="button" id="hero-try-sample-btn" class="button button-quiet">Try sample deck</button>
-          </div>
-          <p class="hero-direct-links">
-            Or open a tool directly:
-            <a href="/anki-deck-editor/">Deck Editor</a> ·
-            <a href="/anki-deck-inspector/">Deck Inspector</a> ·
-            <a href="/anki-apkg-to-csv/">APKG to CSV</a> ·
-            <a href="/anki-deck-diff/">Deck Diff</a>
-          </p>
-        </div>
-
-        <div class="hero-visual">
-          <button
-            type="button"
-            id="hero-card-flip"
-            class="hero-art hero-art-interactive"
-            aria-pressed="false"
-            aria-label="Flip sample Japanese study card between Front and edited Back"
-          >
-            <span class="study-card study-card-back">
-              <span class="study-card-head">
-                <span class="study-label">Back · Safe edit</span>
-                <span class="study-card-badge">History kept</span>
-              </span>
-              <span class="study-answer">Sunlight <del class="hero-diff-del">thru</del> <ins class="hero-diff-ins">through</ins> leaves.</span>
-              <span class="study-card-foot">Scheduling &amp; media untouched · click to flip</span>
-            </span>
-            <span class="study-card study-card-front">
-              <span class="study-card-head">
-                <span class="study-label">Front</span>
-                <span class="study-card-badge">2 reviews kept</span>
-              </span>
-              <span class="study-word" lang="ja">木漏れ日</span>
-              <span class="study-reading">komorebi · image &amp; audio intact</span>
-              <span class="study-card-foot">Click to see safe edit →</span>
-            </span>
-          </button>
-          <p class="hero-card-caption">
-            <span>From the built-in Japanese Essentials sample</span>
-            <button type="button" id="hero-card-sample-btn" class="hero-card-link">Inspect this deck ↓</button>
-          </p>
-        </div>
-      </section>
-
-      <section class="quick-drop-panel" id="hub-drop-zone" aria-labelledby="quick-drop-heading">
-        <div class="quick-drop-head">
-          <h2 id="quick-drop-heading">Start with your deck — see what's inside first</h2>
-          <p class="hint">
-            Drop any <code>.apkg</code> file to get one clear summary, then choose whether to fix a note, check missing media, or export data.
-          </p>
-        </div>
-
-        <div class="quick-drop-controls">
-          <div class="file-field quick-drop-file-field dropzone-surface dropzone-light">
-            <div class="dropzone-head">
-              <svg class="dropzone-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-              <label for="hub-apkg-file">Choose or drop an .apkg file</label>
-            </div>
-            <div class="file-picker-control">
-              <span class="file-picker-btn" id="hub-file-picker-cta" aria-hidden="true">Choose .apkg file</span>
-              <span class="file-picker-name" id="hub-file-picker-name" data-has-file="false">No file selected</span>
-              <input
-                type="file"
-                id="hub-apkg-file"
-                name="hub-apkg-file"
-                accept=".apkg,.colpkg"
-                aria-describedby="hub-file-hint hub-privacy-proof"
-              />
-            </div>
-            <p id="hub-file-hint" class="hint">
-              Up to 50 MiB · works with modern and classic Anki exports · drag &amp; drop anywhere on this page
-            </p>
-            <div id="hub-privacy-proof" class="privacy-proof">
-              <p>
-                <strong>Processed in your browser — never uploaded to a server.</strong> Your original file stays untouched, and nothing is saved after you close this tab.
-              </p>
-              <details class="privacy-verify-details">
-                <summary>How it stays private &amp; what happens on tab close</summary>
-                <ul>
-                  <li><strong>Zero uploads:</strong> Every byte stays inside this browser tab (you can confirm in DevTools → Network: only local app files load when you open a deck).</li>
-                  <li><strong>Tab-only memory:</strong> Any edits you make exist only while the tab is open and are discarded on close or reload unless you download your updated <code>.apkg</code>.</li>
-                  <li><strong>Local tool handoff:</strong> Switching from Overview to Editor, Inspector, or CSV passes the file locally in your browser's temporary storage and deletes it immediately on arrival.</li>
-                </ul>
-              </details>
-            </div>
-          </div>
-          <div class="quick-drop-actions">
-            <button type="button" id="hub-sample-btn" class="button button-outline">
-              Try sample deck
-            </button>
-            <button type="button" id="hub-clear-btn" class="button button-outline" hidden disabled>
-              Clear
-            </button>
-          </div>
-        </div>
-
-        <p id="hub-status" class="status-banner" role="status" aria-live="polite"></p>
-        <div id="hub-progress-bar" class="progress-track" role="progressbar" aria-label="Package loading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
-          <span class="progress-track-fill"></span>
-        </div>
-        <section id="hub-error-box" class="panel-card error-guidance-card" aria-labelledby="hub-error-title" hidden></section>
-
-        <div id="hub-quick-summary" class="quick-summary" hidden>
-          <div class="quick-summary-head">
-            <h3 id="hub-summary-headline" class="quick-summary-headline"></h3>
-            <p class="hint" id="hub-file-meta"></p>
-          </div>
-          <div class="meta-badges">
-            <span class="format-tag" id="hub-format-tag"></span>
-            <span class="pill pill-readonly" id="hub-counts-pill"></span>
-            <span class="pill pill-reviewed" id="hub-editable-pill"></span>
-            <span class="pill" id="hub-media-pill"></span>
-            <span class="pill pill-readonly" id="hub-study-pill"></span>
-          </div>
-
-          <p class="quick-summary-prompt">What would you like to do with this deck?</p>
-
-          <div class="task-router-grid">
-            <button type="button" id="hub-open-editor-btn" class="task-card-btn">
-              <span class="task-card-title">Fix a note</span>
-              <span class="task-card-desc">Search cards, fix typos or Cloze hints, and download an updated .apkg.</span>
-              <span class="task-card-meta" id="hub-editor-meta"></span>
-            </button>
-            <button type="button" id="hub-open-inspector-btn" class="task-card-btn">
-              <span class="task-card-title">Check media &amp; audit</span>
-              <span class="task-card-desc">Find missing images/audio, unused files, duplicates, and card states.</span>
-              <span class="task-card-meta" id="hub-inspector-meta"></span>
-            </button>
-            <button type="button" id="hub-open-exporter-btn" class="task-card-btn">
-              <span class="task-card-title">Export data</span>
-              <span class="task-card-desc">Convert cards to Excel-ready CSV, JSON, or Markdown tables.</span>
-              <span class="task-card-meta" id="hub-exporter-meta"></span>
-            </button>
-          </div>
-
-          <div class="quick-summary-secondary">
-            <button type="button" id="hub-open-diff-btn" class="button button-outline button-small">
-              Compare with another version (Deck Diff)
-            </button>
-          </div>
-
-          <details id="hub-tech-details" class="tech-details">
-            <summary>Technical details</summary>
-          </details>
-        </div>
-      </section>
-
-      <div class="section-heading">
-        <h2>Or open a dedicated tool directly</h2>
-      </div>
-      <section class="tool-grid" aria-label="Available tools">
-        <article class="panel-card">
-          <h2>Anki Deck Editor</h2>
-          <p>
-            Designed for language learners fixing typos, adding examples, or polishing Cloze hints without losing review history or breaking reverse cards.
-          </p>
-          <ul>
-            <li>Search card text and <code>tag:</code> labels in 50-note batches</li>
-            <li>Filter by deck, note type, or quick status chips</li>
-            <li>Edit Basic, Reversed, Optional Reversed, and raw Cloze notes</li>
-            <li>Review inline word diffs before exporting one <code>.apkg</code></li>
-          </ul>
-          <div class="panel-card-actions">
-            <a class="button button-primary" href="/anki-deck-editor/">Launch Deck Editor</a>
-          </div>
-        </article>
-
-        <article class="panel-card">
-          <h2>Anki Deck Inspector</h2>
-          <p>
-            Audit any exported deck before sharing, importing, or editing. Spot missing image and audio assets or inspect corrupt archive errors in seconds.
-          </p>
-          <ul>
-            <li>Detect <code>.anki21b</code>, <code>.anki21</code>, and <code>.anki2</code> format versions</li>
-            <li>Break down decks, note types, card counts, and study history</li>
-            <li>List missing image and <code>[sound:...]</code> filenames referenced in fields</li>
-            <li>Explain why damaged or unsupported files cannot be opened</li>
-          </ul>
-          <div class="panel-card-actions">
-            <a class="button button-outline" href="/anki-deck-inspector/">Launch Deck Inspector</a>
-          </div>
-        </article>
-
-        <article class="panel-card">
-          <h2>APKG to CSV Converter</h2>
-          <p>
-            Turn any Anki deck into clean spreadsheets or structured data for Excel, Google Sheets, Notion, or scripts without installing desktop add-ons.
-          </p>
-          <ul>
-            <li>Export to CSV (UTF-8 BOM), TSV, JSON, or Markdown tables</li>
-            <li>Filter by specific subdeck or note type with a 10-row live preview</li>
-            <li>Strip HTML markup cleanly or keep raw fields and tags</li>
-            <li>Preserve Arabic, Japanese, and accented scripts cleanly in Excel</li>
-          </ul>
-          <div class="panel-card-actions">
-            <a class="button button-outline" href="/anki-apkg-to-csv/">Launch CSV Converter</a>
-          </div>
-        </article>
-
-        <article class="panel-card">
-          <h2>Anki Deck Diff</h2>
-          <p>
-            Compare two versions of any <code>.apkg</code> package side by side before importing. Audit every added, removed, or edited card and export changelogs.
-          </p>
-          <ul>
-            <li>Match notes by GUID or first-field text across exports</li>
-            <li>Highlight word-level field changes, tag updates, and media deltas</li>
-            <li>Keep memory low by streaming Deck A and Deck B snapshots</li>
-            <li>Download Markdown changelogs or JSON diff reports</li>
-          </ul>
-          <div class="panel-card-actions">
-            <a class="button button-outline" href="/anki-deck-diff/">Launch Deck Diff</a>
-          </div>
-        </article>
-      </section>
-
-      <section class="format-grid" aria-label="Compatibility and privacy guarantees">
-        <article class="format-card">
-          <h3>Works with old and new Anki exports</h3>
-          <p>
-            Reads and exports modern and classic <code>.apkg</code> decks in their original format, preserving card IDs, scheduling intervals, and review history.
-          </p>
-        </article>
-        <article class="format-card">
-          <h3>Protects Cloze cards &amp; media</h3>
-          <p>
-            Checks deletion numbers, nesting, and math delimiters before saving, and keeps your original HTML formatting and image or audio filenames intact.
-          </p>
-        </article>
-        <article class="format-card">
-          <h3>Zero uploads &amp; tab-only memory</h3>
-          <p>
-            Everything runs inside this browser tab. Your original file is never modified or sent to a server, and closing the tab discards unsaved drafts.
-          </p>
-        </article>
-      </section>
-
-      <details class="package-help">
-        <summary>Technical specifications: supported formats &amp; browser engine</summary>
-        <p>
-          Supports <code>.anki21b</code> (Schema 18 Zstd + Protobuf media index), legacy <code>.anki21</code>, and classic <code>.anki2</code> (Schema 11 SQLite). The Web Worker and SQLite WebAssembly engine load lazily only after you pick or drop a deck.
+    <main class="workstation workstation-hub" id="main-content" tabindex="-1">
+      <section class="hub-hero" id="hub-hero" aria-labelledby="hub-heading">
+        <h1 id="hub-heading" class="hub-title">Local-first workbench<br class="hero-break" /> for Anki <span class="pkg">.apkg</span> decks.</h1>
+        <p class="hub-sub">
+          Inspect schemas, repair notes without touching review history, audit missing media, and export clean CSVs right inside tab memory.
         </p>
-      </details>
+
+        <div class="cta-row">
+          <button type="button" id="hero-choose-file-btn" class="button button-primary">
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M7 1.6v7.2M4 6l3 3 3-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 10.4v.9c0 .6.5 1.1 1.1 1.1h7.8c.6 0 1.1-.5 1.1-1.1v-.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            Choose .apkg file
+          </button>
+          <button type="button" id="hub-sample-btn" class="button button-ghost">
+            Load sample deck <span class="cta-kbd">⌘ S</span>
+          </button>
+          <button type="button" id="hub-clear-btn" class="button button-ghost" hidden disabled>
+            Clear
+          </button>
+        </div>
+
+        <div class="cta-meta">
+          <span>50 MiB ceiling</span><i></i>
+          <span>SQLite WASM in a Worker</span><i></i>
+          <span>Nothing leaves this tab</span>
+        </div>
+
+        <div class="bench" id="hub-drop-zone">
+          <span class="screw tl" aria-hidden="true"></span>
+          <span class="screw tr" aria-hidden="true"></span>
+          <span class="screw bl" aria-hidden="true"></span>
+          <span class="screw br" aria-hidden="true"></span>
+
+          <div class="winbar">
+            <span class="deck-ico" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><rect x="1.4" y="3" width="12.2" height="9" rx="1.6" stroke="#8FA3B8" stroke-width="1.1"/><path d="M1.8 5.6h11.4" stroke="#8FA3B8" stroke-width="1.1"/><path d="M4.4 8.2h3.2M4.4 10h5.4" stroke="#5F7288" stroke-width="1"/></svg>
+            </span>
+            <span class="fname" id="bench-file-name">Japanese_Essentials.apkg</span>
+            <span class="tag-mono amber" id="bench-format-ext">.anki21b</span>
+            <span class="tag-mono" id="bench-schema-tag">Schema 18 · Zstd</span>
+            <span class="spacer"></span>
+            <span class="live"><span class="d"></span>Tab Memory Only</span>
+            <span class="drop-hint">
+              <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true"><path d="M5.5 1.2v5.6M3.2 4.6l2.3 2.3 2.3-2.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.4 8.4v.7c0 .4.3.7.7.7h6.8c.4 0 .7-.3.7-.7v-.7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+              Drop .apkg anywhere
+            </span>
+          </div>
+
+          <div class="bench-body">
+            <aside class="pane-left">
+              <div class="micro">Package <em id="bench-pkg-state">sample preview</em></div>
+              <div class="bench-dropzone file-picker-control">
+                <div class="dz-top">
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.2" y="4" width="11.6" height="8.2" rx="1.4" stroke="#7E92A8" stroke-width="1.1"/><path d="M3.6 4V2.8c0-.4.3-.7.7-.7h5.4c.4 0 .7.3.7.7V4" stroke="#7E92A8" stroke-width="1.1"/><path d="M1.6 7.2h3.1l.7 1.2h3.2l.7-1.2h3.1" stroke="#5F7288" stroke-width="1"/></svg>
+                  <span id="hub-file-picker-cta">Drop .apkg / .colpkg</span>
+                </div>
+                <span class="dz-sub" id="hub-file-picker-name" data-has-file="false">or browse · ≤ 50 MiB</span>
+                <input
+                  type="file"
+                  id="hub-apkg-file"
+                  name="hub-apkg-file"
+                  accept=".apkg,.colpkg"
+                  aria-label="Choose an .apkg deck"
+                  aria-describedby="hub-file-hint hub-privacy-proof"
+                />
+              </div>
+              <span id="hub-file-hint" class="visually-hidden">Up to 50 MiB · works with modern and classic Anki exports · drag &amp; drop anywhere on this page</span>
+
+              <div class="stat-list">
+                <div class="stat"><span>Notes</span><span class="v" id="bench-stat-notes">412</span></div>
+                <div class="stat"><span>Cards</span><span class="v" id="bench-stat-cards">824</span></div>
+                <div class="stat"><span>Schedule</span><span class="v ok" id="bench-stat-schedule">FSRS v5 intact</span></div>
+                <div class="stat"><span>Missing media</span><span class="v ok" id="bench-stat-missing">0 <span class="u">files</span></span></div>
+              </div>
+
+              <div class="subdecks">
+                <div class="micro">Subdecks <em id="bench-subdeck-count">2</em></div>
+                <div class="tree" id="bench-subdeck-tree">
+                  <div class="tree-row"><span class="caret" aria-hidden="true">▾</span>Japanese<span class="count">412</span></div>
+                  <div class="tree-row on"><span class="caret" aria-hidden="true">▾</span>&nbsp;Core<span class="count">286</span></div>
+                  <div class="tree-row"><span class="caret" aria-hidden="true">▾</span>&nbsp;Kana<span class="count">126</span></div>
+                </div>
+              </div>
+
+              <div class="side-foot"><span class="d" aria-hidden="true"></span><span id="bench-side-foot">Package verified · no repair needed</span></div>
+            </aside>
+
+            <section class="pane-mid" aria-label="Live note editor and cloze diff preview">
+              <div class="note-head">
+                <span class="nt">Basic + Audio</span>
+                <span class="id">Note #1042</span>
+                <button type="button" id="hero-card-flip" class="bench-flip-btn" aria-pressed="false" aria-label="Toggle Front and edited Back card preview">Flip card</button>
+                <span class="kept"><span class="d" aria-hidden="true"></span>2 reviews kept</span>
+              </div>
+
+              <div class="bench-card-stage">
+                <div class="field">
+                  <div class="field-label">
+                    <span class="micro">Front</span>
+                    <span class="r">Noto Sans JP · JP glyph check</span>
+                  </div>
+                  <div class="field-body">
+                    <div class="jp">木漏れ日</div>
+                    <div class="reading">
+                      <span class="romaji">komorebi</span>
+                      <div class="speaker" aria-hidden="true">
+                        <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1.4 3.6h1.5L5 1.7v6.6L2.9 6.4H1.4V3.6Z" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><path d="M6.5 3.4c.6.4 1 1 .9 1.7 0 .6-.4 1.1-.9 1.5" stroke="currentColor" stroke-width="1" stroke-linecap="round"/></svg>
+                      </div>
+                    </div>
+                    <div class="token-row">
+                      <span class="cloze"><span class="b">{{</span><span class="c">c1</span><span class="b">::</span>sunlight<span class="b">}}</span></span>
+                      <span class="audio-pill">
+                        <span class="play" aria-hidden="true"><svg width="7" height="7" viewBox="0 0 7 7" fill="none"><path d="M1.8 1.2 5.6 3.5 1.8 5.8V1.2Z" fill="#38BDF8"/></svg></span>
+                        <span class="wave" aria-hidden="true">
+                          <i style="height:4px"></i><i style="height:8px"></i><i style="height:11px"></i><i style="height:6px"></i><i style="height:9px"></i><i style="height:3px"></i><i style="height:7px"></i><i style="height:10px"></i><i style="height:5px"></i>
+                        </span>
+                        komorebi.mp3
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="divider"></div>
+
+                <div class="diff-block">
+                  <div class="dh">
+                    <span class="lbl">Back · word diff</span>
+                    <span class="pill">field 2 of 2</span>
+                  </div>
+                  <div class="diff-text">
+                    <span class="ctx">Sunlight </span><del>thru</del><ins>through</ins><span class="ctx"> leaves.</span>
+                  </div>
+                </div>
+
+                <div class="note-extra">
+                  <div class="ne-row">
+                    <span class="ne-l">Tags</span>
+                    <span class="tg">jlpt::n1</span>
+                    <span class="tg">season::spring</span>
+                    <span class="tg a">audio</span>
+                    <span class="ne-r">3 tags</span>
+                  </div>
+                  <div class="ne-row">
+                    <span class="ne-l">Extra</span>
+                    <span class="ne-txt">Literally “sunlight filtering through leaves.”</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="history-strip">
+                <span><em>FSRS</em>S 34.2 d</span>
+                <span><em>D</em>4.8</span>
+                <span><em>Lapses</em>0</span>
+                <span><em>Deck</em>Japanese::Core</span>
+                <span class="hd"><span class="d" aria-hidden="true"></span>schedule untouched</span>
+              </div>
+              <div class="export-strip">
+                <span class="okline"><span class="d" aria-hidden="true"></span>Original revlog preserved</span>
+                <span class="sep" aria-hidden="true"></span>
+                <span class="ready">Ready to export .apkg</span>
+                <button type="button" id="bench-export-demo-btn" class="mini-btn">
+                  <svg width="10" height="10" viewBox="0 0 10 10" fill="none" aria-hidden="true"><path d="M5 1.2v5M2.9 3.9 5 6.1l2.1-2.2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.4 7.6v.5c0 .4.3.7.7.7h5.8c.4 0 .7-.3.7-.7v-.5" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+                  Inspect sample
+                </button>
+              </div>
+            </section>
+
+            <aside class="pane-right">
+              <div class="micro">Tool modes <em>live</em></div>
+              <div class="tools">
+                <button type="button" class="tool on" data-tool-route="/anki-deck-editor/">
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M1.6 2.4h8.8M1.6 6h5.6M1.6 9.6h7.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="9.7" cy="6" r="1.1" fill="currentColor"/></svg>
+                  Editor
+                </button>
+                <button type="button" class="tool" data-tool-route="/anki-deck-inspector/">
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><circle cx="5.2" cy="5.2" r="3.3" stroke="currentColor" stroke-width="1.2"/><path d="M7.7 7.7 10.4 10.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+                  Inspector
+                </button>
+                <button type="button" class="tool" data-tool-route="/anki-apkg-to-csv/">
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><rect x="1.4" y="2" width="9.2" height="8" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M1.6 4.4h8.8M4.6 4.4V9.8" stroke="currentColor" stroke-width="1.1"/></svg>
+                  CSV
+                </button>
+                <button type="button" class="tool" data-tool-route="/anki-deck-diff/">
+                  <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M4.4 1.6v8.8M7.6 1.6v8.8" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2 1.6"/><path d="M1.6 6h2.4M8 6h2.4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+                  Diff
+                </button>
+              </div>
+
+              <div class="telemetry">
+                <div class="micro">Local telemetry <em id="bench-telemetry-time">t+0.4s</em></div>
+                <div class="tel-row"><span>Network requests</span><span class="val"><span class="d" aria-hidden="true"></span>0</span></div>
+                <div class="tel-row"><span>SQLite WASM</span><span class="val cy" id="bench-wasm-state">Worker idle</span></div>
+                <div class="tel-row"><span>Storage</span><span class="val dim">Ephemeral RAM</span></div>
+                <div class="tel-row"><span>Package read</span><span class="val" id="bench-read-ms">41.2 ms</span></div>
+              </div>
+
+              <div class="integrity">
+                <div class="ih">INTEGRITY <b id="bench-integrity-pct">100%</b></div>
+                <div class="bar"><i id="bench-bar-primary" style="width:68%"></i><i class="g" id="bench-bar-secondary" style="width:31%"></i></div>
+                <div class="ticks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+              </div>
+            </aside>
+          </div>
+
+          <p id="hub-status" class="status-banner bench-status" role="status" aria-live="polite"></p>
+          <div id="hub-progress-bar" class="progress-track bench-progress" role="progressbar" aria-label="Package loading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
+            <span class="progress-track-fill"></span>
+          </div>
+          <section id="hub-error-box" class="panel-card error-guidance-card bench-drawer" aria-labelledby="hub-error-title" hidden></section>
+
+          <div id="hub-quick-summary" class="quick-summary bench-drawer" hidden>
+            <div class="quick-summary-head">
+              <h3 id="hub-summary-headline" class="quick-summary-headline"></h3>
+              <p class="hint" id="hub-file-meta"></p>
+            </div>
+            <div class="meta-badges">
+              <span class="format-tag" id="hub-format-tag"></span>
+              <span class="pill pill-readonly" id="hub-counts-pill"></span>
+              <span class="pill pill-reviewed" id="hub-editable-pill"></span>
+              <span class="pill" id="hub-media-pill"></span>
+              <span class="pill pill-readonly" id="hub-study-pill"></span>
+            </div>
+
+            <p class="quick-summary-prompt">What would you like to do with this deck?</p>
+
+            <div class="task-router-grid">
+              <button type="button" id="hub-open-editor-btn" class="task-card-btn">
+                <span class="task-card-title">Fix a note</span>
+                <span class="task-card-desc">Search cards, fix typos or Cloze hints, and download an updated .apkg.</span>
+                <span class="task-card-meta" id="hub-editor-meta"></span>
+              </button>
+              <button type="button" id="hub-open-inspector-btn" class="task-card-btn">
+                <span class="task-card-title">Check media &amp; audit</span>
+                <span class="task-card-desc">Find missing images/audio, unused files, duplicates, and card states.</span>
+                <span class="task-card-meta" id="hub-inspector-meta"></span>
+              </button>
+              <button type="button" id="hub-open-exporter-btn" class="task-card-btn">
+                <span class="task-card-title">Export data</span>
+                <span class="task-card-desc">Convert cards to Excel-ready CSV, JSON, or Markdown tables.</span>
+                <span class="task-card-meta" id="hub-exporter-meta"></span>
+              </button>
+            </div>
+
+            <div class="quick-summary-secondary">
+              <button type="button" id="hub-open-diff-btn" class="button button-outline button-small">
+                Compare with another version (Deck Diff)
+              </button>
+            </div>
+
+            <details id="hub-tech-details" class="tech-details">
+              <summary>Technical details</summary>
+            </details>
+          </div>
+
+          <div id="hub-privacy-proof" class="privacy-proof bench-privacy">
+            <p>
+              <strong>Processed in your browser — never uploaded to a server.</strong> Your original file stays untouched, and nothing is saved after you close this tab.
+            </p>
+            <details class="privacy-verify-details">
+              <summary>How it stays private &amp; what happens on tab close</summary>
+              <ul>
+                <li><strong>Zero uploads:</strong> Every byte stays inside this browser tab (you can confirm in DevTools → Network: only local app files load when you open a deck).</li>
+                <li><strong>Tab-only memory:</strong> Any edits you make exist only while the tab is open and are discarded on close or reload unless you download your updated <code>.apkg</code>.</li>
+                <li><strong>Local tool handoff:</strong> Switching from Overview to Editor, Inspector, or CSV passes the file locally in your browser's temporary storage and deletes it immediately on arrival.</li>
+              </ul>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <div class="section-head">
+        <h2>Four instruments, <span>one workbench.</span></h2>
+        <div class="meta"><span class="d" aria-hidden="true"></span>All processing in tab memory</div>
+      </div>
+
+      <section class="bento" aria-label="Available tools">
+        <article class="bento-card c7">
+          <div class="card-head">
+            <div class="ico" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M1.8 3.2h4.1l1 1.3h6.3v7.2H1.8V3.2Z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M1.8 3.2v8.5" stroke="currentColor" stroke-width="1.1"/></svg>
+            </div>
+            <div>
+              <div class="card-title"><a href="/anki-deck-editor/">Anki Deck Editor</a></div>
+              <div class="card-sub">Batch-search, repair and export notes — scheduling untouched.</div>
+            </div>
+            <a class="card-tag" href="/anki-deck-editor/">Editor</a>
+          </div>
+
+          <div class="split">
+            <div>
+              <ul class="feats">
+                <li><b>50-note batch search</b> with <code class="k">tag:</code> filtering across fields.</li>
+                <li>Basic / Reversed / Optional Reversed and raw <b>Cloze</b> editing.</li>
+                <li>Word-level diff verification before any change is committed.</li>
+                <li>Intact <b>FSRS / SM-2</b> history carried into the exported package.</li>
+              </ul>
+              <div class="batch">
+                <div class="batch-h"><span>Batch queue</span><span><b>18</b> / 50 staged</span></div>
+                <div class="batch-bar"><i style="width:36%"></i></div>
+                <div class="batch-rows">
+                  <div><span class="st ok">reviewed</span>#1042 <span class="jp">木漏れ日</span></div>
+                  <div><span class="st">queued</span>#1043 <span class="jp">木漏れ日</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="editor-side">
+              <div class="mini-editor">
+                <div class="me-bar">
+                  <span class="tab"><span class="d" aria-hidden="true"></span>Note #1042 · Back</span>
+                  <span class="cp">cloze</span>
+                </div>
+                <div class="me-code">
+                  <div class="cl"><span class="ln">12</span><span class="cd"><span class="tok-a">{{c1::sunlight}}</span> <span class="tok-e">through</span></span></div>
+                  <div class="cl"><span class="ln">13</span><span class="cd"><span class="tok-c">&lt;audio&gt;</span> komorebi.mp3 <span class="tok-c">&lt;/audio&gt;</span></span></div>
+                  <div class="cl"><span class="ln">14</span><span class="cd">leaves falling <span class="tok-e">slowly</span></span></div>
+                </div>
+                <div class="me-foot">
+                  <span class="valid-pill"><svg width="8" height="8" viewBox="0 0 8 8" fill="none" aria-hidden="true"><path d="M1.2 4.2 3.1 6 6.8 2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>Cloze valid · c1</span>
+                  <span class="rst">2 / 2 fields</span>
+                </div>
+              </div>
+              <div class="mini-diff">
+                <div class="mdh">FIELD DIFF</div>
+                <div class="mdl">- Sunlight <span class="del">thru</span> leaves.</div>
+                <div class="mdl">+ Sunlight <span class="ins">through</span> leaves.</div>
+              </div>
+              <div class="editor-facts">
+                <span class="fact g"><span class="d" aria-hidden="true"></span>revlog kept</span>
+                <span class="fact"><span class="d" aria-hidden="true"></span>50 / batch</span>
+                <span class="fact a"><span class="d" aria-hidden="true"></span>cloze checked</span>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <article class="bento-card c5">
+          <div class="card-head">
+            <div class="ico amb" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><circle cx="6.6" cy="6.6" r="4.1" stroke="currentColor" stroke-width="1.2"/><path d="M9.6 9.6 13 13" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="M4.7 6.6h3.8M6.6 4.7v3.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
+            </div>
+            <div>
+              <div class="card-title"><a href="/anki-deck-inspector/">Anki Deck Inspector</a></div>
+              <div class="card-sub">Read the package before you touch a single note.</div>
+            </div>
+            <a class="card-tag" href="/anki-deck-inspector/">Inspector</a>
+          </div>
+
+          <ul class="feats">
+            <li><code class="k">.anki21b</code> <code class="k">.anki21</code> <code class="k">.anki2</code> schema detection.</li>
+            <li>Missing images, orphaned <code class="k">[sound:...]</code> and unused files.</li>
+            <li>Duplicate notes plus card-state breakdown per deck.</li>
+          </ul>
+
+          <div class="meters">
+            <div class="meter">
+              <div class="mt"><span>Schema 18 · Zstd</span><span class="m">detected</span></div>
+              <div class="track"><i style="width:100%"></i></div>
+            </div>
+            <div class="meter">
+              <div class="mt"><span>Media linked</span><span class="m ok">100%</span></div>
+              <div class="track"><i class="g" style="width:100%"></i></div>
+            </div>
+            <div class="meter">
+              <div class="mt"><span>Corrupt checks</span><span class="m ok">OK</span></div>
+              <div class="track"><i class="g" style="width:100%"></i></div>
+            </div>
+          </div>
+          <div class="inset-strip"><span class="d" aria-hidden="true"></span>0 missing · 0 unused<span class="r">824 cards</span></div>
+          <div class="state-line"><span class="n"><i></i>New 118</span><span class="l"><i></i>Learn 24</span><span class="d"><i></i>Due 600</span><span><i></i>Susp 82</span></div>
+        </article>
+
+        <article class="bento-card c5">
+          <div class="card-head">
+            <div class="ico em" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><rect x="1.6" y="2.2" width="11.8" height="10.6" rx="1.4" stroke="currentColor" stroke-width="1.2"/><path d="M1.8 5.4h11.4M5.8 5.4v7.2M9.6 5.4v7.2" stroke="currentColor" stroke-width="1"/></svg>
+            </div>
+            <div>
+              <div class="card-title"><a href="/anki-apkg-to-csv/">APKG to CSV</a></div>
+              <div class="card-sub">Spreadsheet-ready exports, encoding handled.</div>
+            </div>
+            <a class="card-tag" href="/anki-apkg-to-csv/">CSV</a>
+          </div>
+
+          <ul class="feats">
+            <li>UTF-8 BOM CSV tuned for Excel with <b>Arabic</b> and <b>Japanese</b>.</li>
+            <li>TSV, JSON and Markdown tables from the same field map.</li>
+            <li>10-row live preview; optional HTML tag stripping.</li>
+          </ul>
+
+          <div class="csv">
+            <div class="csv-bar"><span>preview.csv</span><span>rows 1–3</span><span class="bom">UTF-8 BOM</span></div>
+            <div class="csv-table-wrap" style="overflow-x: auto">
+              <table>
+                <tr><th>front</th><th>reading</th><th>audio</th></tr>
+                <tr><td class="jp">木漏れ日</td><td>komorebi</td><td><span class="audio">komorebi.mp3</span></td></tr>
+                <tr><td class="ar">مرحبا</td><td>marhaba</td><td><span class="mut">—</span></td></tr>
+                <tr><td class="jp">傘</td><td>kasa</td><td><span class="audio">kasa.mp3</span></td></tr>
+              </table>
+            </div>
+            <div class="csv-foot"><span class="d" aria-hidden="true"></span>412 rows ready<span class="r">strip HTML · on</span></div>
+          </div>
+        </article>
+
+        <article class="bento-card c7">
+          <div class="card-head">
+            <div class="ico" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><path d="M5 2v11M10 2v11" stroke="currentColor" stroke-width="1.1" stroke-dasharray="2.2 1.8"/><path d="M1.5 7.5h2.2M11.3 7.5h2.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M2.4 5.6 1 7.5l1.4 1.9M12.6 5.6 14 7.5l-1.4 1.9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+            <div>
+              <div class="card-title"><a href="/anki-deck-diff/">Anki Deck Diff</a></div>
+              <div class="card-sub">Line up two decks and see exactly what moved.</div>
+            </div>
+            <a class="card-tag" href="/anki-deck-diff/">Diff</a>
+          </div>
+
+          <div class="split">
+            <ul class="feats">
+              <li>Compare Deck A vs Deck B by <b>GUID</b> or first-field text.</li>
+              <li>Word-level field, tag and media deltas in one pass.</li>
+              <li>Low-memory streaming snapshots for large collections.</li>
+              <li>Markdown or JSON changelogs for review and archiving.</li>
+            </ul>
+
+            <div>
+              <div class="guid-compare">
+                <div class="gc">
+                  <div class="gch"><span class="n">DECK A</span><span class="v">412 notes</span></div>
+                  <div class="row"><span class="gid">a1f8…c204</span></div>
+                  <div class="row"><span class="gid">7d31…9be0</span></div>
+                  <div class="row"><span class="gid">b04c…11a7</span></div>
+                </div>
+                <div class="gc">
+                  <div class="gch"><span class="n">DECK B</span><span class="v">416 notes</span></div>
+                  <div class="row"><span class="gid">a1f8…c204</span></div>
+                  <div class="row"><span class="gid">e2b9…4d13</span></div>
+                  <div class="row"><span class="gid">7d31…9be0</span></div>
+                </div>
+              </div>
+              <div class="delta-row">
+                <span class="delta add"><span class="sym">+</span>4 added</span>
+                <span class="delta edit"><span class="sym">~</span>12 edited</span>
+                <span class="delta media"><span class="sym">−</span>2 media</span>
+              </div>
+            </div>
+          </div>
+          <div class="changelog">
+            <div class="clh"><span>changelog.md</span><span class="r">matched by GUID · 412 / 416 notes</span></div>
+            <div class="cll"><span class="mk add">+</span><span class="gid">a1f8…c204</span><span class="txt">added note · Japanese::Core</span></div>
+            <div class="cll"><span class="mk edit">~</span><span class="gid">7d31…9be0</span><span class="txt">back · "thru" → "through"</span></div>
+            <div class="cll"><span class="mk media">−</span><span class="gid">b04c…11a7</span><span class="txt">komorebi.mp3 unlinked</span></div>
+          </div>
+        </article>
+      </section>
+
+      <section class="spec" aria-label="Technical specifications">
+        <div class="spec-mod">
+          <span class="ruler" aria-hidden="true"></span>
+          <div class="smh">
+            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true"><path d="M2 2.2h9v8.6H2V2.2Z" stroke="currentColor" stroke-width="1.1"/><path d="M4.2 4.6h4.6M4.2 6.5h4.6M4.2 8.4h2.8" stroke="currentColor" stroke-width="1"/></svg>
+            <span class="n">Round-Trip Formats</span>
+          </div>
+          <p><span class="m">.anki21b</span> (Schema 18 Zstd+Protobuf), <span class="m">.anki21</span>, <span class="m">.anki2</span> (Schema 11 SQLite) — card IDs, intervals and <b>revlog</b> preserved on export.</p>
+        </div>
+        <div class="spec-mod">
+          <span class="ruler" aria-hidden="true"></span>
+          <div class="smh">
+            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true"><path d="M6.5 1.5 10.8 3v3.5c0 2.4-1.8 4.2-4.3 5-2.5-.8-4.3-2.6-4.3-5V3L6.5 1.5Z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M4.6 6.4 6 7.8l2.5-2.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="n">Cloze &amp; Media Guard</span>
+          </div>
+          <p>Validates deletion indices, nesting and math delimiters; leaves HTML and <span class="m">[sound:...]</span> asset filenames intact.</p>
+        </div>
+        <div class="spec-mod">
+          <span class="ruler" aria-hidden="true"></span>
+          <div class="smh">
+            <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true"><rect x="1.6" y="2.2" width="9.8" height="7" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M4.4 11.2h4.2M6.5 9.4v1.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><path d="M4.2 5h4.6" stroke="currentColor" stroke-width="1" opacity=".5"/></svg>
+            <span class="n">Zero-Network Execution</span>
+          </div>
+          <p>WebAssembly SQLite &amp; Worker run purely in tab RAM; <b>zero uploads</b>; closing the tab purges working state.</p>
+        </div>
+      </section>
 
       <section class="faq-section" aria-labelledby="hub-faq-heading">
         <h2 id="hub-faq-heading">Frequently asked questions</h2>
