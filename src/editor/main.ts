@@ -18,6 +18,7 @@ import type {
 } from "../engine/types.ts";
 import { renderNotePreview } from "../ui/card-preview.ts";
 import {
+  bindToolAnchorHandoffs,
   consumeHandoffFromLocation,
   loadSampleDeckFile,
   savePendingDeckHandoff,
@@ -34,6 +35,7 @@ import {
   setFieldErrorState,
   setSelectedFileIndicator,
   setupDialogLightDismiss,
+  setupFaqAccordions,
   setupResponsiveNav,
   setupWindowDropTarget,
   triggerApkgDownload,
@@ -139,6 +141,7 @@ const noteCardsDetails = document.getElementById("note-cards-details") as HTMLDe
 const noteCardsSummary = document.getElementById("note-cards-summary") as HTMLElement;
 const noteCardsBody = document.getElementById("note-cards-body") as HTMLDivElement;
 
+const batchBarEl = document.querySelector<HTMLElement>(".batch-bar");
 const batchStatusTitle = document.getElementById("batch-status-title") as HTMLElement;
 const batchStatusDetail = document.getElementById("batch-status-detail") as HTMLSpanElement;
 const exportNoopBtn = document.getElementById("export-noop-btn") as HTMLButtonElement;
@@ -194,6 +197,7 @@ const shortcutsClose = document.getElementById("shortcuts-close") as HTMLButtonE
 
 setupResponsiveNav(header);
 setupThemeToggle(themeToggleBtn);
+setupFaqAccordions();
 setupDialogLightDismiss();
 
 // Lazy worker client: never spawns a Worker until a file is selected or dropped.
@@ -261,6 +265,8 @@ let pendingBulkPreview: BulkReplacePreviewResult | null = null;
 let pendingBulkTagPreview: BulkTagPreviewResult | null = null;
 let undoStack: DraftSnapshot[] = [];
 let redoStack: DraftSnapshot[] = [];
+let lastExportedSignature: string | null = null;
+let suppressBeforeUnload = false;
 
 function cloneDrafts(
   drafts: ReadonlyMap<number, ReadonlyMap<number, string>>
@@ -576,6 +582,27 @@ function hasUnsavedDrafts(): boolean {
   return state.tagDrafts.size > 0;
 }
 
+function computeDraftSignature(): string {
+  const fieldParts: string[] = [];
+  for (const noteId of Array.from(state.drafts.keys()).sort((a, b) => a - b)) {
+    const map = state.drafts.get(noteId);
+    if (!map || map.size === 0) continue;
+    for (const idx of Array.from(map.keys()).sort((a, b) => a - b)) {
+      fieldParts.push(`${noteId}:${idx}=${JSON.stringify(map.get(idx) ?? "")}`);
+    }
+  }
+  const tagParts: string[] = [];
+  for (const noteId of Array.from(state.tagDrafts.keys()).sort((a, b) => a - b)) {
+    tagParts.push(`${noteId}=${JSON.stringify(state.tagDrafts.get(noteId) ?? [])}`);
+  }
+  return `${fieldParts.join("|")}#${tagParts.join("|")}`;
+}
+
+function hasUnexportedDrafts(): boolean {
+  if (!hasUnsavedDrafts()) return false;
+  return lastExportedSignature === null || computeDraftSignature() !== lastExportedSignature;
+}
+
 function buildBatchEdits(): BatchNoteEdit[] {
   const edits: BatchNoteEdit[] = [];
   for (const [noteId, fieldMap] of state.drafts) {
@@ -603,6 +630,10 @@ function scheduleAutoSave(): void {
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
     autoSaveTimer = null;
+    if (!hasUnexportedDrafts()) {
+      void clearDeckDrafts(fp);
+      return;
+    }
     void saveDeckDrafts(
       fp,
       fileName,
@@ -667,6 +698,7 @@ function updateBatchControls(): void {
   const changedTagNotesCount = state.tagDiffs.filter((d) => d.changed).length;
   const errorCount = state.fieldErrors.length;
   const hasDeck = Boolean(state.inspection);
+  const hasUnexported = hasUnexportedDrafts();
 
   trySampleBtn.disabled = state.busy;
   clearDeckBtn.hidden = !hasDeck;
@@ -676,11 +708,17 @@ function updateBatchControls(): void {
   if (openExporterCrossBtn) openExporterCrossBtn.disabled = !hasDeck || state.busy;
   if (compareDiffCrossBtn) compareDiffCrossBtn.disabled = !hasDeck || state.busy || errorCount > 0;
 
-  if (editedNotesCount > 0) {
+  if (editedNotesCount > 0 && hasUnexported) {
     deckDraftsPill.hidden = false;
+    deckDraftsPill.className = "pill pill-edited";
     deckDraftsPill.textContent = `${formatCount(editedNotesCount, "note")} edited`;
+  } else if (editedNotesCount > 0) {
+    deckDraftsPill.hidden = false;
+    deckDraftsPill.className = "pill pill-reviewed";
+    deckDraftsPill.textContent = `${formatCount(editedNotesCount, "note")} exported`;
   } else {
     deckDraftsPill.hidden = true;
+    deckDraftsPill.className = "pill pill-edited";
     deckDraftsPill.textContent = "";
   }
 
@@ -692,6 +730,17 @@ function updateBatchControls(): void {
     deckErrorsPill.textContent = "";
   }
 
+  if (batchBarEl) {
+    batchBarEl.dataset.state =
+      errorCount > 0
+        ? "error"
+        : hasUnexported
+          ? "dirty"
+          : editedNotesCount > 0
+            ? "exported"
+            : "clean";
+  }
+
   if (errorCount > 0) {
     batchStatusTitle.textContent = `Export blocked: ${formatCount(errorCount, "validation error")}`;
     batchStatusDetail.textContent = state.fieldErrors[0]?.message ?? "Fix all field errors before exporting.";
@@ -699,11 +748,14 @@ function updateBatchControls(): void {
     const totalDraftFields = Array.from(state.drafts.values()).reduce((acc, m) => acc + m.size, 0);
     batchStatusTitle.textContent = `Validating ${formatCount(editedNotesCount, "note")} (${formatCount(totalDraftFields + changedTagNotesCount, "change")})…`;
     batchStatusDetail.textContent = "Checking Cloze, Basic, and tag constraints in worker memory.";
-  } else if (editedNotesCount > 0) {
+  } else if (editedNotesCount > 0 && hasUnexported) {
     const displayChanges = Math.max(changedFieldsCount + changedTagNotesCount, editedNotesCount);
     batchStatusTitle.textContent = `${formatCount(editedNotesCount, "note")} (${formatCount(displayChanges, "change")}) ready to export`;
     batchStatusDetail.textContent =
-      "Drafts auto-save locally in this browser until exported or discarded. Your original file on disk stays untouched.";
+      "Unexported drafts auto-save locally in this browser (up to 14 days) until exported or discarded.";
+  } else if (editedNotesCount > 0) {
+    batchStatusTitle.textContent = "All edits exported";
+    batchStatusDetail.textContent = `Exported ${formatCount(editedNotesCount, "edited note")}. Your changes stay loaded if you want to keep refining, or use Download original copy for the unmodified deck.`;
   } else {
     batchStatusTitle.textContent = "No unsaved edits";
     batchStatusDetail.textContent = "Downloading now returns an exact byte-for-byte copy of your original deck.";
@@ -722,7 +774,9 @@ function updateBatchControls(): void {
   reviewDiffsBtn.disabled = !hasDeck || state.busy || editedNotesCount === 0;
   reviewDiffsBtn.textContent = `Review diffs (${editedNotesCount})`;
   exportBatchBtn.textContent =
-    editedNotesCount > 0 ? `Download .apkg (${editedNotesCount})` : "Download .apkg";
+    editedNotesCount > 0 && hasUnexported
+      ? `Download .apkg (${editedNotesCount})`
+      : "Download .apkg";
 
   const totalPages = Math.max(1, Math.ceil(state.totalMatches / PAGE_SIZE));
   prevPageBtn.disabled = !hasDeck || state.busy || state.page <= 0;
@@ -1138,9 +1192,23 @@ function renderActiveNoteCards(note: NoteDetail): void {
   noteCardsBody.append(ul);
 }
 
+function formatActiveNoteHeading(note: NoteDetail): string {
+  const raw = state.drafts.get(note.noteId)?.get(0) ?? note.fields[0]?.value ?? "";
+  const plain = stripHtmlPreservingMediaFilenames(raw).replace(/\s+/g, " ").trim();
+  if (!plain) return `Note ${note.noteId}`;
+  return plain.length > 72 ? `${plain.slice(0, 71)}…` : plain;
+}
+
+function syncActiveNoteHeadingText(note: NoteDetail): void {
+  activeNoteHeading.dir = "auto";
+  activeNoteHeading.textContent = formatActiveNoteHeading(note);
+  activeNoteSubtitle.textContent = `${note.deckName} · ${note.notetypeName} · ${formatCount(note.cards.length, "card")} · ID ${note.noteId}`;
+}
+
 function syncActiveItemPreviewInList(): void {
   const note = state.activeNote;
   if (!note) return;
+  syncActiveNoteHeadingText(note);
   const item = state.items.find((i) => i.noteId === note.noteId);
   if (!item) return;
 
@@ -1350,8 +1418,7 @@ function renderActiveNote(): void {
   noteDetailContainer.hidden = false;
   syncViewModeUi();
 
-  activeNoteHeading.textContent = `Note ${note.noteId}`;
-  activeNoteSubtitle.textContent = `${note.deckName} · ${note.notetypeName} · ${formatCount(note.cards.length, "card")}`;
+  syncActiveNoteHeadingText(note);
 
   activeNoteBadges.replaceChildren();
   const eligBadge = document.createElement("span");
@@ -1529,6 +1596,11 @@ async function runBatchValidation(announceErrors: boolean): Promise<void> {
     if (announceErrors && result.fieldErrors.length > 0) {
       announceErrorPolitely(result.fieldErrors[0].message);
     }
+    if (result.fieldErrors.length > 0) {
+      setStatus(result.fieldErrors[0].message, "error");
+    } else if (statusBanner.dataset.tone === "error") {
+      setStatus("Validation errors resolved.", "info");
+    }
   } catch (err) {
     if (seq !== validateSeq) return;
     if (err instanceof WorkerClientError && err.code !== "CANCELLED") {
@@ -1700,6 +1772,7 @@ function resetDeckState(message: string): void {
   state.activeNote = null;
   state.drafts.clear();
   state.tagDrafts.clear();
+  lastExportedSignature = null;
   undoStack = [];
   redoStack = [];
   state.fieldErrors = [];
@@ -1774,6 +1847,7 @@ async function openPackageFile(
   state.inspection = null;
   state.drafts.clear();
   state.tagDrafts.clear();
+  lastExportedSignature = null;
   undoStack = [];
   redoStack = [];
   state.fieldErrors = [];
@@ -1904,7 +1978,7 @@ discardSavedDraftsBtn?.addEventListener("click", () => {
 });
 
 function requestWithDirtyGuard(action: () => void): void {
-  if (!hasUnsavedDrafts()) {
+  if (!hasUnexportedDrafts()) {
     action();
     return;
   }
@@ -1998,10 +2072,20 @@ function handoffEditorFile(targetPath: "/anki-deck-inspector/" | "/anki-apkg-to-
     void (async () => {
       setStatus(`Preparing local handoff for "${fileToHandoff.name}"…`, "info");
       const saved = await savePendingDeckHandoff(fileToHandoff);
+      if (!saved) {
+        const msg = "Local browser handoff storage is unavailable. Open the tool directly and re-select your file.";
+        setStatus(msg, "error");
+        showToast(msg, { tone: "error" });
+        return;
+      }
       const search = new URLSearchParams(query || "");
-      if (saved) search.set("handoff", "1");
+      search.set("handoff", "1");
       const qs = search.toString();
+      suppressBeforeUnload = true;
       window.location.assign(qs ? `${targetPath}?${qs}` : targetPath);
+      setTimeout(() => {
+        suppressBeforeUnload = false;
+      }, 1500);
     })();
   });
 }
@@ -2024,7 +2108,17 @@ compareDiffCrossBtn?.addEventListener("click", () => {
     const fileToHandoff = currentFile;
     void (async () => {
       const saved = await savePendingDeckHandoff(fileToHandoff);
-      window.location.assign(saved ? "/anki-deck-diff/?handoff=1" : "/anki-deck-diff/");
+      if (!saved) {
+        const msg = "Could not store local handoff in browser storage.";
+        setStatus(msg, "error");
+        showToast(msg, { tone: "error" });
+        return;
+      }
+      suppressBeforeUnload = true;
+      window.location.assign("/anki-deck-diff/?handoff=1");
+      setTimeout(() => {
+        suppressBeforeUnload = false;
+      }, 1500);
     })();
     return;
   }
@@ -2035,6 +2129,19 @@ compareDiffCrossBtn?.addEventListener("click", () => {
   setStatus("Exporting draft copy for Deck Diff comparison…", "info");
   void (async () => {
     try {
+      if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+      }
+      if (currentFingerprint && hasUnexportedDrafts()) {
+        await saveDeckDrafts(
+          currentFingerprint,
+          origFile.name,
+          origFile.size,
+          buildBatchEdits(),
+          buildBatchTagEdits()
+        );
+      }
       const res = await client.exportBatch(
         buildBatchEdits(),
         buildBatchTagEdits(),
@@ -2044,7 +2151,18 @@ compareDiffCrossBtn?.addEventListener("click", () => {
         type: "application/octet-stream",
       });
       const saved = await savePendingDeckPairHandoff(origFile, editedFile);
-      window.location.assign(saved ? "/anki-deck-diff/?handoff=pair" : "/anki-deck-diff/");
+      if (!saved) {
+        const msg = "Could not store local diff handoff in browser storage. Try downloading the edited .apkg and loading both files in Deck Diff.";
+        setStatus(msg, "error");
+        showToast(msg, { tone: "error" });
+        return;
+      }
+      setStatus("Opening Deck Diff…", "info");
+      suppressBeforeUnload = true;
+      window.location.assign("/anki-deck-diff/?handoff=pair");
+      setTimeout(() => {
+        suppressBeforeUnload = false;
+      }, 1500);
     } catch (err) {
       setStatus(err instanceof Error ? err.message : "Could not prepare diff comparison.", "error");
     } finally {
@@ -2054,6 +2172,24 @@ compareDiffCrossBtn?.addEventListener("click", () => {
     }
   })();
 });
+
+bindToolAnchorHandoffs(
+  document.querySelectorAll<HTMLAnchorElement>("#site-menu a[href]"),
+  () => currentFile,
+  {
+    isBusy: () => state.busy,
+    onBeforeNavigate: (_path, proceed) => {
+      requestWithDirtyGuard(() => {
+        suppressBeforeUnload = true;
+        proceed();
+      });
+    },
+    onStatus: (msg, tone = "info") => {
+      setStatus(msg, tone);
+      if (tone === "error") showToast(msg, { tone: "error" });
+    },
+  }
+);
 
 searchForm.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -2321,6 +2457,14 @@ async function handleExport(
     );
     triggerApkgDownload(result.bytes, result.fileName);
 
+    if (edits.length > 0 || tagEdits.length > 0) {
+      lastExportedSignature = computeDraftSignature();
+    }
+
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
     if (currentFingerprint) {
       void clearDeckDrafts(currentFingerprint);
       hideDraftRecoveryBanner();
@@ -2675,7 +2819,7 @@ openShortcutsBtn?.addEventListener("click", () => {
 shortcutsClose?.addEventListener("click", () => shortcutsDialog?.close("close"));
 
 window.addEventListener("beforeunload", (event) => {
-  if (hasUnsavedDrafts()) {
+  if (!suppressBeforeUnload && hasUnexportedDrafts()) {
     event.preventDefault();
     event.returnValue = "";
   }

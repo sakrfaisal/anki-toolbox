@@ -425,3 +425,260 @@ export function setupWindowDropTarget(onFile: (file: File) => void): void {
 
   window.addEventListener("blur", hideOverlay);
 }
+
+/**
+ * Enhances `.faq-list` `<details>` elements with exclusive opening and smooth
+ * slide transitions while keeping one item open by default.
+ */
+export function setupFaqAccordions(root: ParentNode = document): void {
+  const FALLBACK_MS = 340;
+
+  interface FaqItem {
+    details: HTMLDetailsElement;
+    summary: HTMLElement;
+    answer: HTMLDivElement;
+    inner: HTMLDivElement;
+    state: "open" | "closed" | "opening" | "closing";
+    rafId: number;
+    fallbackTimer: ReturnType<typeof setTimeout> | null;
+    onEnd: ((event: TransitionEvent) => void) | null;
+  }
+
+  const prefersReducedMotion = (): boolean =>
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const cancelPending = (item: FaqItem): void => {
+    if (item.rafId) {
+      cancelAnimationFrame(item.rafId);
+      item.rafId = 0;
+    }
+    if (item.fallbackTimer !== null) {
+      clearTimeout(item.fallbackTimer);
+      item.fallbackTimer = null;
+    }
+    if (item.onEnd) {
+      item.answer.removeEventListener("transitionend", item.onEnd);
+      item.onEnd = null;
+    }
+  };
+
+  const setImmediate = (item: FaqItem, shouldOpen: boolean): void => {
+    cancelPending(item);
+    item.details.open = shouldOpen;
+    item.state = shouldOpen ? "open" : "closed";
+    item.details.dataset.faqState = item.state;
+    item.answer.style.height = shouldOpen ? "auto" : "0px";
+  };
+
+  for (const list of root.querySelectorAll<HTMLElement>(".faq-list")) {
+    if (list.dataset.faqBound === "true") continue;
+    list.dataset.faqBound = "true";
+
+    const detailsList = Array.from(
+      list.querySelectorAll<HTMLDetailsElement>(":scope > details")
+    );
+    if (detailsList.length === 0) continue;
+
+    const firstOpen = detailsList.find((d) => d.open) ?? detailsList[0];
+    for (const d of detailsList) {
+      d.open = d === firstOpen;
+    }
+
+    const items: FaqItem[] = [];
+
+    for (const details of detailsList) {
+      const summary = details.querySelector<HTMLElement>(":scope > summary");
+      if (!summary) continue;
+
+      const answer = document.createElement("div");
+      answer.className = "faq-answer";
+      const inner = document.createElement("div");
+      inner.className = "faq-answer-inner";
+
+      const contentNodes = Array.from(details.childNodes).filter(
+        (node) => node !== summary
+      );
+      inner.append(...contentNodes);
+      answer.append(inner);
+      details.append(answer);
+
+      const isInitiallyOpen = details.open;
+      const initialState = isInitiallyOpen ? "open" : "closed";
+      details.dataset.faqState = initialState;
+      answer.style.height = isInitiallyOpen ? "auto" : "0px";
+
+      items.push({
+        details,
+        summary,
+        answer,
+        inner,
+        state: initialState,
+        rafId: 0,
+        fallbackTimer: null,
+        onEnd: null,
+      });
+    }
+
+    if (items.length === 0) continue;
+
+    const animateTransition = (
+      toOpen: FaqItem | null,
+      toClose: FaqItem[]
+    ): void => {
+      if (prefersReducedMotion()) {
+        for (const item of toClose) {
+          setImmediate(item, false);
+        }
+        if (toOpen) {
+          setImmediate(toOpen, true);
+        }
+        return;
+      }
+
+      const closeOps: Array<{ item: FaqItem; startHeight: number }> = [];
+      for (const item of toClose) {
+        cancelPending(item);
+        if (!item.details.open) {
+          setImmediate(item, false);
+          continue;
+        }
+        const startHeight = item.answer.getBoundingClientRect().height;
+        item.state = "closing";
+        item.answer.style.height = `${startHeight}px`;
+        closeOps.push({ item, startHeight });
+      }
+
+      let openOp: {
+        item: FaqItem;
+        startHeight: number;
+        targetHeight: number;
+      } | null = null;
+      if (toOpen) {
+        cancelPending(toOpen);
+        const wasOpen = toOpen.details.open;
+        const startHeight = wasOpen
+          ? toOpen.answer.getBoundingClientRect().height
+          : 0;
+        if (!wasOpen) {
+          toOpen.details.dataset.faqState = "closed";
+          toOpen.answer.style.height = "0px";
+          toOpen.details.open = true;
+        } else {
+          toOpen.answer.style.height = `${startHeight}px`;
+        }
+        toOpen.state = "opening";
+        const targetHeight = toOpen.inner.getBoundingClientRect().height;
+        openOp = { item: toOpen, startHeight, targetHeight };
+      }
+
+      void list.offsetHeight;
+
+      const involvedItems: FaqItem[] = [
+        ...closeOps.map((op) => op.item),
+        ...(openOp ? [openOp.item] : []),
+      ];
+      if (involvedItems.length === 0) return;
+
+      const rafId = requestAnimationFrame(() => {
+        for (const item of involvedItems) {
+          item.rafId = 0;
+        }
+
+        for (const { item, startHeight } of closeOps) {
+          if (startHeight <= 0.5) {
+            setImmediate(item, false);
+            continue;
+          }
+          item.state = "closing";
+          item.details.dataset.faqState = "closing";
+          item.answer.style.height = "0px";
+
+          const finishClose = (): void => {
+            cancelPending(item);
+            item.state = "closed";
+            item.details.dataset.faqState = "closed";
+            item.details.open = false;
+            item.answer.style.height = "0px";
+          };
+
+          item.onEnd = (event: TransitionEvent) => {
+            if (event.target === item.answer && event.propertyName === "height") {
+              finishClose();
+            }
+          };
+          item.answer.addEventListener("transitionend", item.onEnd);
+          item.fallbackTimer = setTimeout(finishClose, FALLBACK_MS);
+        }
+
+        if (openOp) {
+          const { item, startHeight, targetHeight } = openOp;
+          if (Math.abs(targetHeight - startHeight) <= 0.5) {
+            setImmediate(item, true);
+          } else {
+            item.state = "opening";
+            item.details.dataset.faqState = "open";
+            item.answer.style.height = `${targetHeight}px`;
+
+            const finishOpen = (): void => {
+              cancelPending(item);
+              item.state = "open";
+              item.details.dataset.faqState = "open";
+              item.answer.style.height = "auto";
+            };
+
+            item.onEnd = (event: TransitionEvent) => {
+              if (
+                event.target === item.answer &&
+                event.propertyName === "height"
+              ) {
+                finishOpen();
+              }
+            };
+            item.answer.addEventListener("transitionend", item.onEnd);
+            item.fallbackTimer = setTimeout(finishOpen, FALLBACK_MS);
+          }
+        }
+      });
+
+      for (const item of involvedItems) {
+        item.rafId = rafId;
+      }
+    };
+
+    for (const item of items) {
+      item.summary.addEventListener("click", (event) => {
+        event.preventDefault();
+        if (item.state === "open" || item.state === "opening") {
+          animateTransition(null, [item]);
+        } else {
+          const siblingsToClose = items.filter(
+            (other) =>
+              other !== item &&
+              (other.state === "open" ||
+                other.state === "opening" ||
+                other.details.open)
+          );
+          animateTransition(item, siblingsToClose);
+        }
+      });
+
+      item.details.addEventListener("toggle", () => {
+        if (item.details.open && item.state === "closed") {
+          for (const other of items) {
+            if (
+              other !== item &&
+              (other.state === "open" ||
+                other.state === "opening" ||
+                other.details.open)
+            ) {
+              setImmediate(other, false);
+            }
+          }
+          setImmediate(item, true);
+        }
+      });
+    }
+  }
+}

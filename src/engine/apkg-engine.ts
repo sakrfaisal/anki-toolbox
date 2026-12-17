@@ -102,6 +102,7 @@ interface InternalNoteRecord {
   tags: string[];
   rawTags: string;
   fields: string[];
+  strippedFields: string[];
   rawFlds: string;
   deckName: string;
   notetypeName: string;
@@ -245,7 +246,14 @@ function getEffectiveNoteView(
   note: InternalNoteRecord,
   draftFields?: ReadonlyMap<number, string>,
   draftTags?: readonly string[]
-): { previewFront: string; previewBackOrText: string; searchCorpus: string; tags: string[] } {
+): {
+  previewFront: string;
+  previewBackOrText: string;
+  searchCorpus: string;
+  tags: string[];
+  fields: string[];
+  strippedFields: string[];
+} {
   const effectiveTags = draftTags ? [...draftTags] : note.tags;
   if ((!draftFields || draftFields.size === 0) && !draftTags) {
     return {
@@ -253,6 +261,8 @@ function getEffectiveNoteView(
       previewBackOrText: note.previewBackOrText,
       searchCorpus: note.searchCorpus,
       tags: note.tags,
+      fields: note.fields,
+      strippedFields: note.strippedFields,
     };
   }
   const fields =
@@ -274,7 +284,14 @@ function getEffectiveNoteView(
     note.notetypeName,
     note.deckName
   );
-  return { previewFront, previewBackOrText, searchCorpus, tags: effectiveTags };
+  return {
+    previewFront,
+    previewBackOrText,
+    searchCorpus,
+    tags: effectiveTags,
+    fields,
+    strippedFields,
+  };
 }
 
 export interface SearchResult {
@@ -749,11 +766,21 @@ export class ApkgSession {
     const quickFilter = params.quickFilter ?? "all";
     const allowedIds = params.onlyNoteIds ? new Set<number>(params.onlyNoteIds) : null;
     const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    const knownFieldPrefixes = new Set<string>(["front", "back"]);
+    for (const nt of this.inspection.notetypes) {
+      for (const fname of nt.fieldNames) {
+        const lowerName = fname.toLowerCase();
+        knownFieldPrefixes.add(lowerName);
+        knownFieldPrefixes.add(lowerName.replace(/\s+/g, "_"));
+      }
+    }
 
     const matchesToken = (
       note: InternalNoteRecord,
       effectiveTags: readonly string[],
       searchCorpus: string,
+      fields: readonly string[],
+      strippedFields: readonly string[],
       rawToken: string
     ): boolean => {
       const negated = rawToken.startsWith("-") && rawToken.length > 1;
@@ -761,11 +788,15 @@ export class ApkgSession {
 
       let matchedToken = false;
       if (lower.startsWith("tag:") && lower.length > 4) {
-        const tagTarget = lower.slice(4);
-        matchedToken = effectiveTags.some((t) => {
-          const tl = t.toLowerCase();
-          return tl === tagTarget || tl.startsWith(`${tagTarget}::`);
-        });
+        const tagTarget = lower.slice(4).replace(/^#+/, "");
+        if (!tagTarget) {
+          matchedToken = false;
+        } else {
+          matchedToken = effectiveTags.some((t) => {
+            const tl = t.toLowerCase();
+            return tl === tagTarget || tl.startsWith(`${tagTarget}::`);
+          });
+        }
       } else if (lower.startsWith("deck:") && lower.length > 5) {
         const deckTarget = lower.slice(5);
         matchedToken =
@@ -789,7 +820,36 @@ export class ApkgSession {
           matchedToken = searchCorpus.includes(lower);
         }
       } else {
-        matchedToken = searchCorpus.includes(lower);
+        const colonIdx = lower.indexOf(":");
+        if (colonIdx > 0 && !lower.includes("::")) {
+          const prefix = lower.slice(0, colonIdx);
+          const targetVal = lower.slice(colonIdx + 1);
+          if (targetVal.length > 0 && knownFieldPrefixes.has(prefix)) {
+            const targetIndices: number[] = [];
+            for (let i = 0; i < note.fieldNames.length; i++) {
+              const fn = note.fieldNames[i].toLowerCase();
+              if (fn === prefix || fn.replace(/\s+/g, "_") === prefix) {
+                targetIndices.push(i);
+              }
+            }
+            if (targetIndices.length === 0) {
+              if (prefix === "front" && fields.length > 0) {
+                targetIndices.push(0);
+              } else if (prefix === "back" && fields.length > 1) {
+                targetIndices.push(1);
+              }
+            }
+            matchedToken = targetIndices.some((idx) => {
+              const strippedVal = (strippedFields[idx] ?? "").toLowerCase();
+              const rawVal = (fields[idx] ?? "").toLowerCase();
+              return strippedVal.includes(targetVal) || rawVal.includes(targetVal);
+            });
+          } else {
+            matchedToken = searchCorpus.includes(lower);
+          }
+        } else {
+          matchedToken = searchCorpus.includes(lower);
+        }
       }
 
       return negated ? !matchedToken : matchedToken;
@@ -818,7 +878,16 @@ export class ApkgSession {
         const view = getEffectiveNoteView(note, draftFields, draftTags);
         let allMatch = true;
         for (const token of tokens) {
-          if (!matchesToken(note, view.tags, view.searchCorpus, token)) {
+          if (
+            !matchesToken(
+              note,
+              view.tags,
+              view.searchCorpus,
+              view.fields,
+              view.strippedFields,
+              token
+            )
+          ) {
             allMatch = false;
             break;
           }
@@ -1456,11 +1525,16 @@ export class ApkgSession {
             message: `${note.fieldNames[0] ?? "Front"} cannot be blank.`,
           });
         }
-        const wantedOrds = expectedBasicCardOrds(note.eligibility, afterFields);
-        const topologyMismatch =
-          wantedOrds.length !== note.cardOrds.length ||
-          wantedOrds.some((ord, idx) => ord !== note.cardOrds[idx]);
-        if (topologyMismatch && fieldMap.has(1)) {
+        const reverseCardDependsOnBack =
+          note.cardOrds.includes(1) &&
+          (note.eligibility === "basic-reversed" ||
+            (note.eligibility === "basic-optional-reversed" &&
+              !fieldIsEmpty(afterFields[2] ?? "")));
+        if (
+          reverseCardDependsOnBack &&
+          fieldMap.has(1) &&
+          fieldIsEmpty(afterFields[1] ?? "")
+        ) {
           fieldErrors.push({
             noteId,
             fieldIndex: 1,
@@ -1627,7 +1701,8 @@ export class ApkgSession {
       notetypeFilter: options.notetypeFilter,
     });
 
-    const columnMode = options.columnMode ?? "positional";
+    const columnMode =
+      options.columnMode ?? (options.format === "json" ? "union" : "positional");
     const formatCell = (raw: string) =>
       options.stripHtml
         ? stripHtmlPreservingMediaFilenames(raw).replace(/\s+/g, " ").trim()
@@ -2280,6 +2355,7 @@ export class ApkgSession {
         tags,
         rawTags: row.tags,
         fields,
+        strippedFields,
         rawFlds: row.flds,
         deckName,
         notetypeName,

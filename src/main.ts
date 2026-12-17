@@ -1,12 +1,17 @@
 import { PACKAGE_LIMITS } from "./engine/limits.ts";
 import type { PackageInspection } from "./engine/types.ts";
-import { loadSampleDeckFile, savePendingDeckHandoff } from "./ui/deck-handoff.ts";
+import {
+  bindToolAnchorHandoffs,
+  loadSampleDeckFile,
+  savePendingDeckHandoff,
+} from "./ui/deck-handoff.ts";
 import {
   bindDropTarget,
   formatBytes,
   formatCount,
   formatPackageFormatFriendly,
   setSelectedFileIndicator,
+  setupFaqAccordions,
   setupResponsiveNav,
   setupWindowDropTarget,
   updateProgressBar,
@@ -20,6 +25,7 @@ import { ApkgWorkerClient, WorkerClientError } from "./ui/worker-client.ts";
 
 setupResponsiveNav(document.getElementById("site-header"));
 setupThemeToggle(document.getElementById("theme-toggle") as HTMLButtonElement | null);
+setupFaqAccordions();
 
 const heroSection = document.getElementById("hub-hero") as HTMLElement | null;
 const heroChooseFileBtn = document.getElementById("hero-choose-file-btn") as HTMLButtonElement | null;
@@ -55,6 +61,7 @@ const techDetails = document.getElementById("hub-tech-details") as HTMLDetailsEl
 const benchFileName = document.getElementById("bench-file-name") as HTMLElement | null;
 const benchFormatExt = document.getElementById("bench-format-ext") as HTMLElement | null;
 const benchSchemaTag = document.getElementById("bench-schema-tag") as HTMLElement | null;
+const benchExampleTag = document.getElementById("bench-example-tag") as HTMLElement | null;
 const benchPkgState = document.getElementById("bench-pkg-state") as HTMLElement | null;
 const benchStatNotes = document.getElementById("bench-stat-notes") as HTMLElement | null;
 const benchStatCards = document.getElementById("bench-stat-cards") as HTMLElement | null;
@@ -126,6 +133,7 @@ function restoreInitialBenchPreview(): void {
   for (const snapshot of initialBenchSnapshots) {
     restoreBenchSnapshot(snapshot);
   }
+  if (benchExampleTag) benchExampleTag.hidden = false;
   if (benchBarPrimary) benchBarPrimary.style.width = initialBarPrimaryWidth;
   if (benchBarSecondary) benchBarSecondary.style.width = initialBarSecondaryWidth;
 }
@@ -171,6 +179,9 @@ function setBusy(nextBusy: boolean): void {
   if (openInspectorBtn) openInspectorBtn.disabled = nextBusy || !currentFile;
   if (openExporterBtn) openExporterBtn.disabled = nextBusy || !currentFile;
   if (openDiffBtn) openDiffBtn.disabled = nextBusy || !currentFile;
+  for (const toolButton of toolModeButtons) {
+    toolButton.disabled = nextBusy;
+  }
 }
 
 function showHubError(code: string, message: string, file?: File): void {
@@ -286,6 +297,7 @@ function renderQuickSummary(info: PackageInspection, elapsedMs: number): void {
     benchSchemaTag.textContent =
       info.format === "anki21b" ? "Schema 18 · Zstd" : "Schema 11 · SQLite";
   }
+  if (benchExampleTag) benchExampleTag.hidden = true;
   if (benchPkgState) benchPkgState.textContent = "loaded";
   if (benchStatNotes) {
     benchStatNotes.textContent = info.noteCount.toLocaleString("en-US");
@@ -329,24 +341,21 @@ function renderQuickSummary(info: PackageInspection, elapsedMs: number): void {
   if (benchSideFoot) {
     benchSideFoot.textContent =
       missingCount === 0
-        ? "Package verified · no repair needed"
-        : `${formatCount(missingCount, "missing media file")} detected`;
+        ? "Archive valid · all media linked"
+        : `Archive valid · ${formatCount(missingCount, "missing media file")}`;
   }
+  if (benchTelemetryTime) benchTelemetryTime.textContent = "live";
   if (benchWasmState) benchWasmState.textContent = "Worker ready";
   if (benchReadMs) benchReadMs.textContent = `${elapsedMs.toFixed(1)} ms`;
 
-  const referencedCount = Math.max(1, info.mediaRefs.referencedCount);
-  const integrityPct =
-    missingCount === 0
+  const mediaLinkedPct =
+    info.mediaRefs.referencedCount === 0
       ? 100
-      : Math.max(
-          50,
-          Math.round((info.mediaRefs.availableCount / referencedCount) * 100)
-        );
-  if (benchIntegrityPct) benchIntegrityPct.textContent = `${integrityPct}%`;
-  if (benchBarPrimary) benchBarPrimary.style.width = `${integrityPct}%`;
+      : Math.round((info.mediaRefs.availableCount / info.mediaRefs.referencedCount) * 100);
+  if (benchIntegrityPct) benchIntegrityPct.textContent = `${mediaLinkedPct}%`;
+  if (benchBarPrimary) benchBarPrimary.style.width = `${mediaLinkedPct}%`;
   if (benchBarSecondary) {
-    benchBarSecondary.style.width = `${Math.max(0, 100 - integrityPct)}%`;
+    benchBarSecondary.style.width = "0%";
   }
 
   setButtonText(benchExportDemoBtn, "Open in Editor");
@@ -574,6 +583,7 @@ const toolModeButtons = Array.from(
 
 for (const toolButton of toolModeButtons) {
   toolButton.addEventListener("click", () => {
+    if (busy) return;
     const route = toolButton.dataset.toolRoute;
     if (!route || !isToolRoute(route)) return;
     for (const other of toolModeButtons) {
@@ -587,20 +597,11 @@ for (const toolButton of toolModeButtons) {
   });
 }
 
-window.addEventListener("keydown", (event) => {
-  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
-  if (event.key.toLowerCase() !== "s") return;
-  const target = event.target;
-  if (
-    target instanceof HTMLInputElement ||
-    target instanceof HTMLTextAreaElement ||
-    target instanceof HTMLSelectElement ||
-    (target instanceof HTMLElement && target.isContentEditable)
-  ) {
-    return;
+bindToolAnchorHandoffs(
+  document.querySelectorAll<HTMLAnchorElement>("#site-menu a[href], .bento a[href]"),
+  () => currentFile,
+  {
+    isBusy: () => busy,
+    onStatus: (msg, tone = "info") => setStatus(msg, tone),
   }
-  event.preventDefault();
-  if (!busy && !currentFile) {
-    triggerSampleLoad(false);
-  }
-});
+);

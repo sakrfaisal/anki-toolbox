@@ -52,7 +52,7 @@
                 Works with modern &amp; classic Anki decks (<code>.apkg</code>) · up to 50 MiB · processed in your browser, never uploaded.
               </p>
               <p id="editor-privacy-proof" class="privacy-proof privacy-proof-hero">
-                Your original file on disk is never modified. Draft edits auto-save locally in your browser for crash recovery (never uploaded) and are cleared when you export or discard.
+                Your original file on disk is never modified. Unexported draft edits auto-save locally in browser IndexedDB (up to 14 days, never uploaded) for crash recovery and clear automatically when you export, clear, or click <em>Discard saved</em>.
               </p>
             </div>
             <button type="button" id="try-sample-btn" class="button button-ghost">
@@ -70,7 +70,7 @@
             <li>Basic, Reversed, Optional Reversed, and Custom multi-field templates</li>
             <li>Raw Cloze editing plus inline audio playback for <code>[sound:...]</code></li>
             <li>Original HTML, media tags, IDs, scheduling, and revlog preserved</li>
-            <li>Drafts stay in tab memory until you download — closing warns if unsaved</li>
+            <li>Unexported drafts auto-save locally for crash recovery (up to 14 days) and clear when you export or discard</li>
           </ul>
         </aside>
       </section>
@@ -120,7 +120,7 @@
                 type="search"
                 id="search-input"
                 name="query"
-                placeholder="Word, tag:grammar, -tag:done, is:leech"
+                placeholder="Word, tag:grammar, deck:vocab, front:傘, is:leech"
                 autocomplete="off"
               />
             </div>
@@ -307,7 +307,7 @@
       <section class="faq-section" aria-labelledby="editor-faq-heading">
         <h2 id="editor-faq-heading">Frequently asked questions</h2>
         <div class="faq-list">
-          <details>
+          <details open>
             <summary>Will editing a note here reset my card scheduling or review history?</summary>
             <p>
               No. The editor keeps every note ID, card ID, FSRS/SM-2 interval, and review log row intact, updating only the edited field text, sort field, checksum, and modification timestamp.
@@ -506,6 +506,17 @@
           <dd>Redo draft batch</dd>
           <dt><kbd>?</kbd></dt>
           <dd>Show this shortcuts dialog</dd>
+        </dl>
+        <h3 style="margin-block: 1rem 0.45rem; font-size: 0.92rem;">Search filters</h3>
+        <dl class="shortcuts-list">
+          <dt><code>tag:name</code> / <code>-tag:name</code></dt>
+          <dd>Include or exclude tags (optional <code>#</code> accepted)</dd>
+          <dt><code>deck:name</code></dt>
+          <dd>Filter by deck name</dd>
+          <dt><code>front:text</code> / <code>back:text</code> / <code>&lt;field&gt;:text</code></dt>
+          <dd>Match text within a specific note field</dd>
+          <dt><code>is:new</code> / <code>learning</code> / <code>review</code> / <code>suspended</code> / <code>buried</code> / <code>leech</code></dt>
+          <dd>Match card study state or leeches</dd>
         </dl>
       </div>
     </dialog>

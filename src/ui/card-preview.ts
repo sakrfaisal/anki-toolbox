@@ -58,12 +58,6 @@ export interface CardPreviewContext {
 }
 
 function parseUntrustedHtml(rawHtml: string): Document {
-  const docWithParse = Document as unknown as {
-    parseHTML?: (html: string) => Document;
-  };
-  if (typeof docWithParse.parseHTML === "function") {
-    return docWithParse.parseHTML(rawHtml);
-  }
   return new DOMParser().parseFromString(rawHtml, "text/html");
 }
 
@@ -131,7 +125,14 @@ function appendSanitizedChildren(
         img.src = cached;
       } else {
         void ctx.getMedia(rawSrc).then((media) => {
-          if (!media || !img.isConnected) return;
+          if (!img.isConnected) return;
+          if (!media) {
+            const missing = document.createElement("span");
+            missing.className = "preview-missing-media";
+            missing.textContent = `Missing image: ${rawSrc}`;
+            img.replaceWith(missing);
+            return;
+          }
           const url = URL.createObjectURL(bytesToBlob(media.bytes, media.mimeType));
           ctx.registerBlobUrl(`img:${rawSrc}`, url);
           img.src = url;

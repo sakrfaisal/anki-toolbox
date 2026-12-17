@@ -1,6 +1,7 @@
 import { PACKAGE_LIMITS } from "../engine/limits.ts";
 import type { EngineErrorCode, PackageInspection } from "../engine/types.ts";
 import {
+  bindToolAnchorHandoffs,
   consumeHandoffFromLocation,
   loadSampleDeckFile,
   savePendingDeckHandoff,
@@ -14,6 +15,7 @@ import {
   formatPackageFormatDetail,
   formatPackageFormatFriendly,
   setSelectedFileIndicator,
+  setupFaqAccordions,
   setupResponsiveNav,
   setupWindowDropTarget,
   triggerApkgDownload,
@@ -96,6 +98,7 @@ const downloadAuditJsonBtn = document.getElementById("download-audit-json-btn") 
 
 setupResponsiveNav(header);
 setupThemeToggle(themeToggleBtn);
+setupFaqAccordions();
 
 // Lazy worker client: never loads Web Worker or WASM until a file is chosen.
 const client = new ApkgWorkerClient();
@@ -103,6 +106,7 @@ let currentMissingNames: string[] = [];
 let currentUnusedNames: string[] = [];
 let currentFile: File | null = null;
 let currentInspection: PackageInspection | null = null;
+let busy = false;
 
 function setStatus(message: string, tone: "info" | "error" = "info"): void {
   statusBanner.textContent = message;
@@ -528,6 +532,7 @@ async function inspectFile(file: File): Promise<void> {
   errorCard.replaceChildren();
   inspectorShell.hidden = true;
   trySampleBtn.disabled = true;
+  busy = true;
   updateProgressBar(progressBar, 5);
   setStatus(`Inspecting "${file.name}" (${formatBytes(file.size)}) locally…`, "info");
 
@@ -555,6 +560,7 @@ async function inspectFile(file: File): Promise<void> {
   } finally {
     updateProgressBar(progressBar, null);
     trySampleBtn.disabled = false;
+    busy = false;
   }
 }
 
@@ -750,34 +756,17 @@ inspectorOpenDuplicatesLink.addEventListener("click", (event) => {
   handoffToEditorWithParams({ filter: "duplicates" });
 });
 
-function bindInspectorHandoffLink(
-  link: HTMLAnchorElement | null,
-  targetPath: "/anki-deck-editor/" | "/anki-apkg-to-csv/" | "/anki-deck-diff/"
-): void {
-  link?.addEventListener("click", (event) => {
-    if (
-      !currentFile ||
-      event.metaKey ||
-      event.ctrlKey ||
-      event.shiftKey ||
-      event.altKey ||
-      event.button !== 0
-    ) {
-      return;
-    }
-    event.preventDefault();
-    const fileToHandoff = currentFile;
-    void (async () => {
-      setStatus(`Preparing local handoff for "${fileToHandoff.name}"…`, "info");
-      const saved = await savePendingDeckHandoff(fileToHandoff);
-      window.location.assign(saved ? `${targetPath}?handoff=1` : targetPath);
-    })();
-  });
-}
-
-bindInspectorHandoffLink(inspectorOpenEditorLink, "/anki-deck-editor/");
-bindInspectorHandoffLink(inspectorOpenExporterLink, "/anki-apkg-to-csv/");
-bindInspectorHandoffLink(inspectorOpenDiffLink, "/anki-deck-diff/");
+bindToolAnchorHandoffs(
+  document.querySelectorAll<HTMLAnchorElement>("#site-menu a[href], #inspector-shell a[href]"),
+  () => currentFile,
+  {
+    isBusy: () => busy,
+    onStatus: (msg, tone = "info") => {
+      setStatus(msg, tone);
+      if (tone === "error") showToast(msg, { tone: "error" });
+    },
+  }
+);
 
 void consumeHandoffFromLocation().then((file) => {
   if (file) {

@@ -318,3 +318,91 @@ export async function consumePairHandoffFromLocation(): Promise<{
   window.history.replaceState(null, "", cleanUrl);
   return consumePendingDeckPairHandoff();
 }
+
+const HANDOFF_TOOL_ROUTES = new Set<string>([
+  "/anki-deck-editor/",
+  "/anki-deck-inspector/",
+  "/anki-apkg-to-csv/",
+  "/anki-deck-diff/",
+]);
+
+export interface ToolAnchorHandoffOptions {
+  isBusy?: () => boolean;
+  onBeforeNavigate?: (targetPath: string, proceed: () => void) => void;
+  onStatus?: (message: string, tone?: "info" | "error") => void;
+}
+
+/**
+ * Intercepts unmodified clicks on navigation or card links to other tools so a loaded deck
+ * transfers automatically via IndexedDB instead of landing on an empty tool page.
+ */
+export function bindToolAnchorHandoffs(
+  anchors: Iterable<HTMLAnchorElement>,
+  getFile: () => File | null,
+  options?: ToolAnchorHandoffOptions
+): void {
+  let handoffInFlight = false;
+
+  for (const link of anchors) {
+    link.addEventListener("click", (event) => {
+      if (
+        event.defaultPrevented ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey ||
+        event.button !== 0
+      ) {
+        return;
+      }
+      const file = getFile();
+      if (!file) return;
+
+      let targetUrl: URL;
+      try {
+        targetUrl = new URL(link.href, window.location.href);
+      } catch {
+        return;
+      }
+      if (
+        targetUrl.origin !== window.location.origin ||
+        targetUrl.pathname === window.location.pathname ||
+        !HANDOFF_TOOL_ROUTES.has(targetUrl.pathname)
+      ) {
+        return;
+      }
+
+      if (options?.isBusy?.() || handoffInFlight) {
+        event.preventDefault();
+        return;
+      }
+
+      event.preventDefault();
+      const execute = () => {
+        handoffInFlight = true;
+        options?.onStatus?.(`Preparing local handoff for "${file.name}"…`, "info");
+        void (async () => {
+          try {
+            const saved = await savePendingDeckHandoff(file);
+            if (!saved) {
+              options?.onStatus?.(
+                "Local browser handoff storage is unavailable. Open the tool directly and re-select your file.",
+                "error"
+              );
+              return;
+            }
+            window.location.assign(`${targetUrl.pathname}?handoff=1`);
+          } finally {
+            handoffInFlight = false;
+          }
+        })();
+      };
+
+      if (options?.onBeforeNavigate) {
+        options.onBeforeNavigate(targetUrl.pathname, execute);
+      } else {
+        execute();
+      }
+    });
+  }
+}

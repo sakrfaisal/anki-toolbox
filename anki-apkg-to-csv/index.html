@@ -110,7 +110,7 @@
               <input
                 type="search"
                 id="exp-search-input"
-                placeholder="Word, tag:grammar, is:leech"
+                placeholder="Word, tag:grammar, deck:vocab, front:傘, is:leech"
                 autocomplete="off"
               />
             </div>
@@ -214,7 +214,7 @@
       <section class="faq-section" aria-labelledby="exporter-faq-heading">
         <h2 id="exporter-faq-heading">Frequently asked questions</h2>
         <div class="faq-list">
-          <details>
+          <details open>
             <summary>Why does Excel sometimes show garbled Arabic or Japanese characters in CSV files?</summary>
             <p>
               Desktop Excel on Windows and macOS expects a UTF-8 Byte Order Mark (BOM) to auto-detect non-ASCII scripts when double-clicking a <code>.csv</code> file. Keep <strong>UTF-8 BOM</strong> enabled so Arabic, Japanese, Chinese, and accented text open cleanly.

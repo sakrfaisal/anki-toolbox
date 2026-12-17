@@ -294,7 +294,7 @@ async function testEditorDesktopAndKeyboard(browser, tmpDownloads) {
   assert.equal(diffCount, 2, "Expected 2 drafted diffs in Review diffs dialog");
   await saveShot(page, "editor-diff-dialog.png");
 
-  // Download edited .apkg from dialog
+  // Download edited .apkg from dialog and verify clean post-export state
   const [download] = await Promise.all([
     page.waitForEvent("download"),
     page.click("#diff-dialog-export"),
@@ -302,6 +302,20 @@ async function testEditorDesktopAndKeyboard(browser, tmpDownloads) {
   const dlPath = path.join(tmpDownloads, download.suggestedFilename());
   await download.saveAs(dlPath);
   assert.ok(fs.statSync(dlPath).size > 1000, "Downloaded .apkg should be non-empty");
+  await page.waitForFunction(() => {
+    const title = document.getElementById("batch-status-title")?.textContent || "";
+    const btn = document.getElementById("export-batch-btn")?.textContent || "";
+    return title === "All edits exported" && btn === "Download .apkg";
+  });
+
+  // Clearing right after export (with no unexported changes) must close cleanly without replace-dialog
+  await page.click("#clear-deck-btn");
+  await page.waitForSelector("#editor-shell", { state: "hidden" });
+
+  // Reopen m1-modern.apkg for Preview, Bulk Replace & dirty-guard checks
+  await page.setInputFiles("#apkg-file", path.join(fixturesDir, "m1-modern.apkg"));
+  await page.waitForSelector("#editor-shell:not([hidden])");
+  await page.waitForSelector("#note-list .note-list-btn");
 
   // Stage 2: Safe Live Card Preview (Cloze AST hide/reveal + zero external requests)
   await page.fill("#search-input", "tag:m1-cloze-standard");
@@ -344,6 +358,11 @@ async function testEditorDesktopAndKeyboard(browser, tmpDownloads) {
   await page.waitForSelector("#empty-search-msg:not([hidden])");
   await page.click("#reset-filters-btn");
   await page.waitForFunction(() => document.querySelectorAll("#note-list .note-list-btn").length >= 10);
+
+  // Make an unexported edit to test replace-deck confirmation dialog
+  const firstDirtyTa = page.locator("#note-fields-container textarea").first();
+  await firstDirtyTa.fill(`${await firstDirtyTa.inputValue()} [dirty-guard-test]`);
+  await page.waitForSelector("#deck-drafts-pill:not([hidden])");
 
   // Test replace-deck confirmation dialog when unsaved drafts exist
   await page.click("#clear-deck-btn");
@@ -396,17 +415,54 @@ async function testEditorDesktopAndKeyboard(browser, tmpDownloads) {
     return title !== "" && title !== "No unsaved edits";
   });
 
-  // Hand off edited deck pair directly to Deck Diff
+  let dialogTriggered = false;
+  page.on("dialog", (dlg) => {
+    dialogTriggered = true;
+    void dlg.dismiss();
+  });
+
+  // Hand off edited deck pair directly to Deck Diff (must not trigger beforeunload prompt)
   await Promise.all([
     page.waitForURL((url) => url.pathname === "/anki-deck-diff/"),
     page.click("#editor-compare-diff-btn"),
   ]);
+  assert.equal(dialogTriggered, false, "Compare in Diff must not trigger beforeunload prompt");
   await page.waitForSelector("#diff-results-shell:not([hidden])");
   await page.waitForFunction(() => {
     const tagsText = document.getElementById("diff-stat-tags")?.textContent || "";
     const cards = document.querySelectorAll("#diff-entries-list .diff-entry-card").length;
     return /\d+\s+tag-only update/.test(tagsText) && !tagsText.startsWith("0 ") && cards >= 1;
   });
+
+  // Short laptop viewport (1265x689) Editor batch-bar occlusion + Preview image rendering check
+  await page.setViewportSize({ width: 1265, height: 689 });
+  await page.goto(`${BASE_URL}/anki-deck-editor/`, { waitUntil: "networkidle" });
+  await page.click("#try-sample-btn");
+  await page.waitForSelector("#editor-shell:not([hidden])");
+  await page.waitForSelector('#note-list .note-list-btn');
+  await page.click('.filter-chip[data-filter="cloze"]');
+  await page.waitForFunction(() => document.querySelectorAll("#note-list .note-list-btn").length === 1);
+  await page.click("#reset-filters-btn");
+  await page.waitForFunction(() => document.querySelectorAll("#note-list .note-list-btn").length === 8);
+  await page.locator("#note-list .note-list-btn").first().click();
+
+  // Verify Note 1 preview renders packaged blob image and Note 8 renders explicit missing-image badge
+  await page.click("#mode-preview-btn");
+  await page.waitForSelector("#note-preview-container img.preview-img");
+  const previewImgInfo = await page.evaluate(() => {
+    const img = document.querySelector("#note-preview-container img.preview-img");
+    return img ? { src: img.getAttribute("src") || "", complete: img.complete, w: img.naturalWidth } : null;
+  });
+  assert.ok(
+    previewImgInfo && previewImgInfo.src.startsWith("blob:") && previewImgInfo.w > 0,
+    `Expected blob image preview with naturalWidth > 0, got ${JSON.stringify(previewImgInfo)}`
+  );
+
+  await page.fill("#search-input", "front:傘");
+  await page.click("#search-submit-btn");
+  await page.waitForFunction(() => document.querySelectorAll("#note-list .note-list-btn").length === 1);
+  await page.waitForSelector("#note-preview-container .preview-missing-media");
+  await page.click("#mode-edit-btn");
 
   assert.deepEqual(guards.externalRequests, []);
   assert.deepEqual(guards.nonGetRequests, []);
@@ -642,6 +698,24 @@ async function testPhase1SampleAndHubHandoff(browser) {
   const editorSearchAfterHandoff = await page.evaluate(() => window.location.search);
   assert.equal(editorSearchAfterHandoff, "", "Handoff query param must be cleaned after editor pickup");
 
+  // Homepage Tool modes panel (.pane-right .tools .tool) hands off loaded deck cleanly
+  await page.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
+  await page.click("#hub-sample-btn");
+  await page.waitForSelector("#hub-quick-summary:not([hidden])");
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === "/anki-deck-inspector/"),
+    page.click('.pane-right .tools .tool[data-tool-route="/anki-deck-inspector/"]'),
+  ]);
+  await page.waitForSelector("#inspector-shell:not([hidden])");
+
+  // Inspector -> Export to CSV / JSON transfers deck cleanly
+  await Promise.all([
+    page.waitForURL((url) => url.pathname === "/anki-apkg-to-csv/"),
+    page.click("#inspector-open-exporter-link"),
+  ]);
+  await page.waitForSelector("#exporter-shell:not([hidden])");
+  await page.waitForFunction(() => document.querySelectorAll("#preview-table-body tr").length === 8);
+
   await page.goto(`${BASE_URL}/anki-deck-inspector/`, { waitUntil: "networkidle" });
   await page.click("#try-sample-btn");
   await page.waitForSelector("#inspector-shell:not([hidden])");
@@ -827,7 +901,8 @@ async function testScaleAndPagination(browser, label, mobile = false, tmpDownloa
     await page.waitForSelector('#note-list:not([aria-busy="true"]) .note-list-btn');
     await page.waitForFunction(() => {
       const heading = document.getElementById("active-note-heading")?.textContent ?? "";
-      return /^Note \d+/.test(heading);
+      const subtitle = document.getElementById("active-note-subtitle")?.textContent ?? "";
+      return heading.length > 0 && heading !== "Select a note" && /ID \d+/.test(subtitle);
     });
     const ta = page.locator("#note-fields-container textarea").first();
     await ta.waitFor({ state: "visible" });
@@ -849,8 +924,6 @@ async function testScaleAndPagination(browser, label, mobile = false, tmpDownloa
 
     // Discard drafts before opening next size
     await page.click("#clear-deck-btn");
-    await page.waitForSelector("#replace-dialog[open]");
-    await page.click("#replace-confirm-btn");
     await page.waitForSelector("#editor-shell", { state: "hidden" });
   }
 

@@ -18,6 +18,7 @@ import {
   formatPackageFormatFriendly,
   formatPackageFormatTechnical,
   setSelectedFileIndicator,
+  setupFaqAccordions,
   setupResponsiveNav,
   triggerFileDownload,
   updateProgressBar,
@@ -79,6 +80,7 @@ const loadMoreBtn = document.getElementById("diff-load-more-btn") as HTMLButtonE
 
 setupResponsiveNav(header);
 setupThemeToggle(themeToggleBtn);
+setupFaqAccordions();
 
 // Lazy worker client: never created until user selects/drops decks or clicks Try sample diff.
 const client = new ApkgWorkerClient();

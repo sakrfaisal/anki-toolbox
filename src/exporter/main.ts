@@ -6,6 +6,7 @@ import type {
   TablePreviewResult,
 } from "../engine/types.ts";
 import {
+  bindToolAnchorHandoffs,
   consumeHandoffFromLocation,
   loadSampleDeckFile,
   savePendingDeckHandoff,
@@ -16,6 +17,7 @@ import {
   formatCount,
   formatPackageFormatFriendly,
   setSelectedFileIndicator,
+  setupFaqAccordions,
   setupResponsiveNav,
   setupWindowDropTarget,
   triggerFileDownload,
@@ -79,6 +81,7 @@ const previewTableBody = document.getElementById("preview-table-body") as HTMLTa
 
 setupResponsiveNav(header);
 setupThemeToggle(themeToggleBtn);
+setupFaqAccordions();
 
 // Lazy worker client: never creates a Worker until a file is opened or sample deck is chosen.
 const client = new ApkgWorkerClient();
@@ -87,6 +90,7 @@ let currentFile: File | null = null;
 let currentInspection: PackageInspection | null = null;
 let latestPreview: TablePreviewResult | null = null;
 let excludedColumns = new Set<string>();
+let userOverrodeColumnMode = false;
 let busy = false;
 let openSeq = 0;
 let exportSeq = 0;
@@ -314,6 +318,7 @@ function clearExporter(message = ""): void {
   currentInspection = null;
   latestPreview = null;
   excludedColumns.clear();
+  userOverrodeColumnMode = false;
   busy = false;
   updateProgressBar(progressBar, null);
   setSelectedFileIndicator(fileInput, filePickerName, filePickerCta, null);
@@ -367,6 +372,7 @@ async function openDeckFile(file: File): Promise<void> {
   currentInspection = null;
   latestPreview = null;
   excludedColumns.clear();
+  userOverrodeColumnMode = false;
   if (searchInput) searchInput.value = "";
   errorCard.hidden = true;
   errorCard.replaceChildren();
@@ -493,11 +499,23 @@ searchInput?.addEventListener("input", () => {
   }, 150);
 });
 
+formatSelect.addEventListener("change", () => {
+  if (!userOverrodeColumnMode && columnModeSelect) {
+    columnModeSelect.value = formatSelect.value === "json" ? "union" : "positional";
+    excludedColumns.clear();
+  }
+  void refreshExportPreview();
+});
+
+columnModeSelect?.addEventListener("change", () => {
+  userOverrodeColumnMode = true;
+  excludedColumns.clear();
+  void refreshExportPreview();
+});
+
 for (const el of [
-  formatSelect,
   deckFilterSelect,
   notetypeFilterSelect,
-  columnModeSelect,
   optStripHtml,
   optIncludeTags,
   optIncludeDeck,
@@ -574,6 +592,18 @@ openInspectorBtn.addEventListener("click", () => {
 openDiffBtn?.addEventListener("click", () => {
   void handoffTo("/anki-deck-diff/");
 });
+
+bindToolAnchorHandoffs(
+  document.querySelectorAll<HTMLAnchorElement>("#site-menu a[href]"),
+  () => currentFile,
+  {
+    isBusy: () => busy,
+    onStatus: (msg, tone = "info") => {
+      setStatus(msg, tone);
+      if (tone === "error") showToast(msg, { tone: "error" });
+    },
+  }
+);
 
 void consumeHandoffFromLocation().then((file) => {
   if (file) {

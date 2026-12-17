@@ -932,6 +932,68 @@ assert.throws(
     const tsvText = new TextDecoder().decode(ankiCsv.bytes);
     assert.ok(tsvText.startsWith("#separator:tab\n#html:true\n#tags column:3\n"));
   }
+
+  // QA fix regressions:
+  // 1. Basic blank Front + edited Back does NOT emit false reverse-card error, whereas Basic (and reversed) blank Back DOES
+  {
+    const sampleBytes = new Uint8Array(
+      fs.readFileSync(path.join(root, "public", "samples", "japanese-essentials.apkg"))
+    );
+    const sampleSession = ApkgSession.open(sampleBytes, "japanese-essentials.apkg", SQL);
+    const sampleAll = sampleSession.search({ query: "", page: 0, pageSize: 50 });
+    const basicItem = sampleAll.items.find((n) => n.eligibility === "basic");
+    const revItem = sampleAll.items.find((n) => n.eligibility === "basic-reversed");
+    assert.ok(basicItem && revItem);
+
+    const basicBlankFront = sampleSession.validateBatch([
+      { noteId: basicItem.noteId, fieldIndex: 0, newValue: "" },
+      { noteId: basicItem.noteId, fieldIndex: 1, newValue: "Still valid back" },
+    ]);
+    assert.equal(basicBlankFront.valid, false);
+    assert.equal(
+      basicBlankFront.fieldErrors.length,
+      1,
+      "Plain Basic note must report only the Front blank error, not a bogus reverse-card error on Back"
+    );
+    assert.equal(basicBlankFront.fieldErrors[0].fieldIndex, 0);
+
+    const revBlankBack = sampleSession.validateBatch([
+      { noteId: revItem.noteId, fieldIndex: 1, newValue: "   " },
+    ]);
+    assert.equal(revBlankBack.valid, false);
+    assert.ok(
+      revBlankBack.fieldErrors.some((e) => e.fieldIndex === 1 && e.message.includes("reverse")),
+      "Basic (and reversed) note must reject blank Back"
+    );
+
+    // 2. Tag # prefix search, front:/back: field-scoped operators
+    const tagHash = sampleSession.search({ query: "tag:#jlpt-n5", page: 0, pageSize: 50 });
+    const tagPlain = sampleSession.search({ query: "tag:jlpt-n5", page: 0, pageSize: 50 });
+    assert.ok(tagHash.totalMatches > 0, "tag:#jlpt-n5 must match notes tagged jlpt-n5");
+    assert.equal(tagHash.totalMatches, tagPlain.totalMatches);
+
+    const frontOnly = sampleSession.search({ query: "front:傘", page: 0, pageSize: 50 });
+    assert.equal(frontOnly.totalMatches, 1, "front:傘 must match note containing 傘 in Front");
+    const backAudit = sampleSession.search({ query: "back:inspector", page: 0, pageSize: 50 });
+    assert.equal(backAudit.totalMatches, 1, "back:inspector must match note containing inspector in Back");
+    const frontAudit = sampleSession.search({ query: "front:inspector", page: 0, pageSize: 50 });
+    assert.equal(frontAudit.totalMatches, 0, "front:inspector must not match Back-only text");
+
+    // 3. Default JSON export uses real field names (union) rather than generic Field 1/2/3
+    const jsonDefault = sampleSession.exportTable({
+      format: "json",
+      stripHtml: true,
+      includeTags: true,
+      includeDeck: true,
+      includeNotetype: false,
+      includeStudyState: false,
+      utf8Bom: false,
+    });
+    const jsonRows = JSON.parse(new TextDecoder("utf-8").decode(jsonDefault.bytes));
+    assert.ok(Array.isArray(jsonRows) && jsonRows.length === 8);
+    assert.ok("Front" in jsonRows[0] && "Back" in jsonRows[0], "Default JSON keys should use real field names");
+    assert.equal("Field 1" in jsonRows[0], false, "Default JSON keys should not fall back to generic Field 1");
+  }
 }
 
 console.log("ALL ENGINE & BOUNDARY CHECKS PASSED");

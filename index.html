@@ -32,7 +32,7 @@
             Choose .apkg file
           </button>
           <button type="button" id="hub-sample-btn" class="button button-ghost">
-            Load sample deck <span class="cta-kbd">⌘ S</span>
+            Load sample deck
           </button>
           <button type="button" id="hub-clear-btn" class="button button-ghost" hidden disabled>
             Clear
@@ -58,8 +58,9 @@
             <span class="fname" id="bench-file-name">Japanese_Essentials.apkg</span>
             <span class="tag-mono amber" id="bench-format-ext">.anki21b</span>
             <span class="tag-mono" id="bench-schema-tag">Schema 18 · Zstd</span>
+            <span class="tag-mono" id="bench-example-tag">Example</span>
             <span class="spacer"></span>
-            <span class="live"><span class="d"></span>Tab Memory Only</span>
+            <span class="live"><span class="d"></span>Local Browser Only</span>
             <span class="drop-hint">
               <svg width="11" height="11" viewBox="0 0 11 11" fill="none" aria-hidden="true"><path d="M5.5 1.2v5.6M3.2 4.6l2.3 2.3 2.3-2.3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.4 8.4v.7c0 .4.3.7.7.7h6.8c.4 0 .7-.3.7-.7v-.7" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>
               Drop .apkg anywhere
@@ -68,7 +69,7 @@
 
           <div class="bench-body">
             <aside class="pane-left">
-              <div class="micro">Package <em id="bench-pkg-state">sample preview</em></div>
+              <div class="micro">Package <em id="bench-pkg-state">example preview</em></div>
               <div class="bench-dropzone file-picker-control">
                 <div class="dz-top">
                   <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true"><rect x="1.2" y="4" width="11.6" height="8.2" rx="1.4" stroke="#7E92A8" stroke-width="1.1"/><path d="M3.6 4V2.8c0-.4.3-.7.7-.7h5.4c.4 0 .7.3.7.7V4" stroke="#7E92A8" stroke-width="1.1"/><path d="M1.6 7.2h3.1l.7 1.2h3.2l.7-1.2h3.1" stroke="#5F7288" stroke-width="1"/></svg>
@@ -102,7 +103,7 @@
                 </div>
               </div>
 
-              <div class="side-foot"><span class="d" aria-hidden="true"></span><span id="bench-side-foot">Package verified · no repair needed</span></div>
+              <div class="side-foot"><span class="d" aria-hidden="true"></span><span id="bench-side-foot">Example preview · drop a file to inspect</span></div>
             </aside>
 
             <section class="pane-mid" aria-label="Live note editor and cloze diff preview">
@@ -207,15 +208,15 @@
               </div>
 
               <div class="telemetry">
-                <div class="micro">Local telemetry <em id="bench-telemetry-time">t+0.4s</em></div>
+                <div class="micro">Local telemetry <em id="bench-telemetry-time">idle</em></div>
                 <div class="tel-row"><span>Network requests</span><span class="val"><span class="d" aria-hidden="true"></span>0</span></div>
                 <div class="tel-row"><span>SQLite WASM</span><span class="val cy" id="bench-wasm-state">Worker idle</span></div>
-                <div class="tel-row"><span>Storage</span><span class="val dim">Ephemeral RAM</span></div>
-                <div class="tel-row"><span>Package read</span><span class="val" id="bench-read-ms">41.2 ms</span></div>
+                <div class="tel-row"><span>Storage</span><span class="val dim">RAM · local drafts</span></div>
+                <div class="tel-row"><span>Package read</span><span class="val" id="bench-read-ms">—</span></div>
               </div>
 
               <div class="integrity">
-                <div class="ih">INTEGRITY <b id="bench-integrity-pct">100%</b></div>
+                <div class="ih">MEDIA LINKED <b id="bench-integrity-pct">100%</b></div>
                 <div class="bar"><i id="bench-bar-primary" style="width:68%"></i><i class="g" id="bench-bar-secondary" style="width:31%"></i></div>
                 <div class="ticks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
               </div>
@@ -274,13 +275,13 @@
 
           <div id="hub-privacy-proof" class="privacy-proof bench-privacy">
             <p>
-              <strong>Processed in your browser — never uploaded to a server.</strong> Your original file stays untouched, and nothing is saved after you close this tab.
+              <strong>Processed in your browser — never uploaded to a server.</strong> Your original file stays untouched in tab memory; unexported Deck Editor drafts auto-save locally in your browser (up to 14 days) for crash recovery until exported or discarded.
             </p>
             <details class="privacy-verify-details">
               <summary>How it stays private &amp; what happens on tab close</summary>
               <ul>
                 <li><strong>Zero uploads:</strong> Every byte stays inside this browser tab (you can confirm in DevTools → Network: only local app files load when you open a deck).</li>
-                <li><strong>Tab-only memory:</strong> Any edits you make exist only while the tab is open and are discarded on close or reload unless you download your updated <code>.apkg</code>.</li>
+                <li><strong>Local-only storage:</strong> Your <code>.apkg</code> package is parsed only in tab memory and never saved. Unexported Deck Editor text and tag edits auto-save locally in browser IndexedDB (never uploaded, auto-expiring after 14 days) and clear immediately when you export, clear, or click <em>Discard saved</em>.</li>
                 <li><strong>Local tool handoff:</strong> Switching from Overview to Editor, Inspector, or CSV passes the file locally in your browser's temporary storage and deletes it immediately on arrival.</li>
               </ul>
             </details>
@@ -496,14 +497,14 @@
             <svg width="13" height="13" viewBox="0 0 13 13" fill="none" aria-hidden="true"><rect x="1.6" y="2.2" width="9.8" height="7" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M4.4 11.2h4.2M6.5 9.4v1.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/><path d="M4.2 5h4.6" stroke="currentColor" stroke-width="1" opacity=".5"/></svg>
             <span class="n">Zero-Network Execution</span>
           </div>
-          <p>WebAssembly SQLite &amp; Worker run purely in tab RAM; <b>zero uploads</b>; closing the tab purges working state.</p>
+          <p>WebAssembly SQLite &amp; Worker run purely in your browser; <b>zero uploads</b>; package bytes stay in tab RAM and unexported Editor drafts clear on export or discard.</p>
         </div>
       </section>
 
       <section class="faq-section" aria-labelledby="hub-faq-heading">
         <h2 id="hub-faq-heading">Frequently asked questions</h2>
         <div class="faq-list">
-          <details>
+          <details open>
             <summary>Can I edit an .apkg deck without losing my FSRS or SM-2 review history?</summary>
             <p>
               Yes. Anki Toolbox edits notes in place inside the original collection schema while preserving note IDs, card IDs, scheduling intervals, FSRS memory states, and review logs.
