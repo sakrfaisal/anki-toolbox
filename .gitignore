@@ -5,3 +5,5 @@ fixtures
 .tmp-test
 __pycache__
 .playwright-cli
+.DS_Store
+.wrangler/
