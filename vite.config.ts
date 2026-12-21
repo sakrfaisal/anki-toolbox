@@ -3,7 +3,6 @@ import { resolve } from "node:path";
 import { defineConfig, type Plugin } from "vite";
 
 const DEFAULT_SITE_ORIGIN = "https://app.ankitoolbox.workers.dev";
-const DEFAULT_CF_WEB_ANALYTICS_TOKEN = "dc866226379c455d8750c4b8451ea140";
 
 function normalizeOrigin(raw: string | undefined): string {
   const candidate = (raw ?? DEFAULT_SITE_ORIGIN).trim().replace(/\/+$/, "");
@@ -76,13 +75,9 @@ function extractFaqEntities(html: string): {
 
 function seoStaticAssetsPlugin(): Plugin {
   const origin = normalizeOrigin(process.env.SITE_ORIGIN || process.env.VITE_SITE_URL);
-  const rawAnalyticsToken = process.env.CF_WEB_ANALYTICS_TOKEN;
+  const rawAnalyticsToken = process.env.CF_WEB_ANALYTICS_TOKEN?.trim() ?? "";
   const cfAnalyticsToken =
-    rawAnalyticsToken === undefined
-      ? DEFAULT_CF_WEB_ANALYTICS_TOKEN
-      : rawAnalyticsToken.trim().toLowerCase() === "off"
-        ? ""
-        : rawAnalyticsToken.trim();
+    rawAnalyticsToken.toLowerCase() === "off" ? "" : rawAnalyticsToken;
   let outDir = "dist";
 
   return {

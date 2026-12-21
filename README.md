@@ -1,74 +1,82 @@
-# Anki Toolbox — Phase 1 PoC
+# Anki Toolbox
 
-Browser-local proof of concept for inspecting and safely editing a single canonical `Basic` note's `Back` field inside modern and legacy Anki `.apkg` packages without losing scheduling, FSRS/SM-2 state, review history, presets, or media.
+Privacy-first, browser-local toolkit for inspecting, editing, converting, and diffing Anki `.apkg` decks. All parsing, editing, and export run locally inside the browser using WebAssembly and Web Workers — deck data never leaves your device.
 
-## Dependencies & Setup
+**Live site:** [https://app.ankitoolbox.workers.dev](https://app.ankitoolbox.workers.dev)
 
-### Node / TypeScript / Vite
+## Tools
 
-- Use Node.js 22.18 or later. The verification script loads TypeScript directly.
-- Pinned packages in `package.json`:
-  - `ankipack@0.3.1`
-  - `fflate@0.8.3`
-  - `fzstd@0.1.1`
-  - `sql.js@1.17.0` (WASM bundled as a same-origin asset via `?url`)
-  - `vite@8.4.0`, `typescript@7.0.2`, `@types/sql.js`
-- Install:
-  ```sh
-  npm ci
-  ```
+| Route | Tool | Purpose |
+| --- | --- | --- |
+| `/` | **Overview** | Hub introducing the toolkit and privacy model |
+| `/anki-deck-editor/` | **Deck Editor** | Browse, search, preview, and edit `.apkg` notes while preserving IDs, scheduling, FSRS/SM-2 state, review history, and media |
+| `/anki-deck-inspector/` | **Deck Inspector** | Inspect package structure, note types, decks, media counts, and missing-media references |
+| `/anki-apkg-to-csv/` | **APKG to CSV** | Export deck notes and metadata to CSV locally |
+| `/anki-deck-diff/` | **Deck Diff** | Compare two `.apkg` packages to review added, removed, and modified notes |
 
-### Headless Anki Verification Backend (Python)
-- Uses temporary profiles/databases only (`tempfile.TemporaryDirectory()`). Never touches user study profiles.
-- Pinned `anki==26.9.4` (matching `/Applications/Anki.app` 26.09.4) and `zstandard==0.25.0`:
-  ```sh
-  python3 -m venv .venv
-  .venv/bin/pip install anki==26.9.4 zstandard==0.25.0
-  ```
+## Supported Formats & Safety Bounds
 
-## Commands
+- **Modern `.apkg`**: Anki 23.10+ packages containing `meta` and Zstd-compressed `collection.anki21b` (schema 18).
+- **Legacy `.apkg`**: Schema 11 packages containing `collection.anki21` (with or without `meta`) or `collection.anki2`.
+- **Resource bounds**: Enforces `50 MiB` archive size, `10,000` ZIP entries, `150 MiB` outer/inner expanded bytes, `64 MiB` decompressed collection database, `8 MiB` decompressed `media` index, and `32 MiB` per media file with Zstd window checks before bounded streaming.
+- **Explicit rejection**: Rejects conflicting metadata or databases, `.colpkg` / `collection.apkg` backups, corrupt archives, unsupported schemas, legacy SQLite databases with triggers, and oversized payloads.
 
-- **Typecheck & Production Build**:
-  ```sh
-  npm run typecheck && npm run build
-  ```
-- **Local Dev Server**:
-  ```sh
-  npm run dev
-  ```
-- **Generate Reproducible Fixtures** (PoC + M1 `.anki21b`/`.anki21`/`.anki2` + `fixtures/manifest.json`, using official Anki 26.9.4):
-  ```sh
-  .venv/bin/python scripts/generate_fixtures.py
-  # Optional scale decks (5 MiB, 25 MiB, ~49.5 MiB <= 50 MiB limit) into fixtures/scale/:
-  .venv/bin/python scripts/generate_fixtures.py --scale 5,25,50
-  ```
-- **Run Engine & Boundary Checks**:
-  ```sh
-  npm run verify:engine
-  ```
-- **Run M1 Fixture Matrix & Scale Checks (Engine + Anki 26.9.4 Contract)**:
-  ```sh
-  .venv/bin/python scripts/verify_fixtures_contract.py
-  npm run verify:fixtures
-  ```
-- **Run Independent Package-Level & 3-Profile Anki 26.9.4 Contract Verification**:
-  ```sh
-  .venv/bin/python scripts/verify_anki_contract.py
-  ```
+## Tech Stack
 
-## Tested Boundary & Conservative Coverage
+- **TypeScript** & **Vite 8**
+- **Web Workers** for non-blocking deck processing
+- **`ankipack`** (`0.3.1`) for modern `.anki21b` handling
+- **`sql.js`** (`1.17.0`) for in-browser SQLite (WASM bundled same-origin)
+- **`fflate`** (`0.8.3`) and **`fzstd`** (`0.1.1`) for ZIP and Zstd handling
 
-- **Supported**:
-  - **Modern `.apkg`**: Anki 23.10+ exports containing `meta` (`PackageMetadata_Version.LATEST`) and `collection.anki21b` (schema 18, Zstd-compressed). Tested against Anki `26.9.4`.
-  - **Legacy `.apkg`**: Schema 11 packages containing `collection.anki21` (with or without `meta`) or `collection.anki2` (pre-metadata layout). Legacy edits are written in-place to the original schema 11 SQLite database, preserving the original ZIP layout, untouched entries, `col`, `cards`, `revlog`, `graves`, `csum`, and media bytes; `sfld` is preserved when the note type sorts by `Front` (`sortf === 0`) and updated when sorting by `Back` (`sortf === 1`).
-  - **Pre-metadata test layout qualification**: `legacy-v11.apkg` is exported directly by official Anki `26.9.4` (`legacy=True`). The pre-metadata test fixtures `legacy-anki21.apkg` and `legacy-anki2.apkg` are derived from that official Anki `legacy-v11.apkg` export by stripping `meta` and (for `legacy-anki2.apkg`) renaming `collection.anki21` to `collection.anki2`.
-- **Resource & Zstd bounds**: Enforces `50 MiB` archive size (checked on `File.size` before buffering and on bytes), `10,000` ZIP entries, `150 MiB` outer/inner expanded bytes, `64 MiB` decompressed `collection.anki21b` / legacy collection, `8 MiB` decompressed `media` index, and `32 MiB` per decompressed/legacy media file with a single-frame Zstd window check before bounded streaming via `fzstd.Decompress`. These are parser limits; safe device-specific file sizes on physical mobile hardware are still unmeasured.
-- **Rejected with explicit errors**: Conflicting metadata or collection databases, `.colpkg` / `collection.apkg` backups, non-ZIP or corrupt archives, unsupported schemas or legacy databases with SQLite triggers, and oversized payloads.
-- **Conservative editing coverage**: Single selected canonical `Basic` note (`Front`, `Back` fields) with a single card at ordinal `0` (`cards.length === 1 && ord === 0`), verified pre/post `setField`. Preserves trailing HTML/`[sound:...]` tokens and rejects blank faces, `U+001F` field separators, NUL/lone surrogates, `> 32,768` char replacements, markup additions (`<`, `>`, `[sound:...]`), and template braces (`{{`, `}}`).
+## Setup & Commands
 
-## Verification results
+Requires **Node.js 22.18+**.
 
-- TypeScript (`npm run typecheck`), production build (`npm run build`), engine & boundary checks (`node scripts/verify_engine.mjs`), and the independent SQLite/Zstd/Media + 3-profile Anki `26.9.4` contract (`scripts/verify_anki_contract.py`) pass for modern (`modern-fsrs.apkg`) and all three legacy layouts (`legacy-v11.apkg`, `legacy-anki21.apkg`, `legacy-anki2.apkg`), including `sortf = 0` / `sortf = 1` regressions and trigger-mutation rejection.
-- The modern no-edit export rewrites the archive container (`ankipack` omits Anki's legacy compatibility stub and SQLite planner statistics and rewrites its collation declarations), while preserving note and card identities, scheduling rows, review history, templates, settings, and decoded media bytes. Legacy no-edit exports return the original archive bytes unchanged.
-- Desktop Chrome and WebKit in an emulated iPhone viewport covered opening, editing and downloading legacy packages. The edit-and-download output from Chrome also passed a smoke test in the Anki Desktop 26.09.4 import dialog in a disposable profile.
-- Physical iOS and Android testing and device-specific archive capacity remain open.
+```sh
+# Install dependencies
+npm ci
+
+# Start local dev server
+npm run dev
+
+# Typecheck and build production assets to ./dist
+npm run typecheck && npm run build
+
+# Run the full verification suite (typecheck, build, fixtures, engine, compat, browser, launch)
+npm run verify:all
+```
+
+Individual verification scripts:
+
+- `npm run verify:engine` — Engine and boundary checks
+- `npm run verify:fixtures` — Multi-format fixture matrix checks
+- `npm run verify:compat` — Compatibility gate
+- `npm run verify:browser` — Browser & privacy gate (Playwright)
+- `npm run verify:launch` — Static routes, SEO canonicals, sitemap, and crawlability checks
+
+### Optional: Headless Anki Python Verification
+
+Uses temporary profiles/databases only (`tempfile.TemporaryDirectory()`), pinned to `anki==26.9.4` and `zstandard==0.25.0`:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install anki==26.9.4 zstandard==0.25.0
+
+.venv/bin/python scripts/generate_fixtures.py
+.venv/bin/python scripts/verify_fixtures_contract.py
+.venv/bin/python scripts/verify_anki_contract.py
+```
+
+## Deployment & Environment Variables
+
+Configured for **Cloudflare Workers Static Assets** via [`wrangler.jsonc`](wrangler.jsonc) (`assets.directory: "./dist"`).
+
+Optional build-time environment variables:
+
+- `SITE_ORIGIN` (or `VITE_SITE_URL`) — Canonical site origin used for `<link rel="canonical">`, Open Graph tags, `robots.txt`, and `sitemap.xml` (defaults to `https://app.ankitoolbox.workers.dev`).
+- `CF_WEB_ANALYTICS_TOKEN` — Optional Cloudflare Web Analytics beacon token. Omitted by default when unset (or set to `off`).
+
+## License
+
+[MIT](LICENSE)
