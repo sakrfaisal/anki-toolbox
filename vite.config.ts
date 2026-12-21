@@ -203,6 +203,12 @@ function seoStaticAssetsPlugin(): Plugin {
                     price: "0",
                     priceCurrency: "USD",
                   },
+                  author: {
+                    "@type": "Person",
+                    name: "Sakhr",
+                    url: "https://sakhr.vercel.app/",
+                    sameAs: ["https://github.com/sakrfaisal"],
+                  },
                 },
               ];
               if (faqEntities.length > 0) {
@@ -409,7 +415,7 @@ function buildSharedFooter(activeRoute: string): string {
         <nav class="footer-links" aria-label="Footer">
 ${links}
         </nav>
-        <span class="foot-ver">works with Anki 23.10+</span>
+        <span class="foot-ver">Built by <a class="foot-author" href="https://sakhr.vercel.app/" target="_blank" rel="noopener noreferrer author">Sakhr</a> · Anki 23.10+</span>
       </div>
     </footer>`;
 }

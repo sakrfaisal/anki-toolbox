@@ -1220,6 +1220,19 @@ pre,
   white-space: nowrap;
 }
 
+.foot-author {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: 2px;
+  transition: text-decoration-color 150ms ease, color 150ms ease;
+}
+
+.foot-author:hover,
+.foot-author:focus-visible {
+  text-decoration-color: currentColor;
+}
+
 /* Future identity spec bar (progressive enhancement) */
 .identity {
   border-block-start: 1px solid var(--line);
