@@ -1,5 +1,12 @@
 # Anki Toolbox
 
+[![Live Site](https://img.shields.io/badge/Live-app.ankitoolbox.workers.dev-111111?style=flat-square)](https://app.ankitoolbox.workers.dev)
+[![CI](https://github.com/sakrfaisal/anki-toolbox/actions/workflows/ci.yml/badge.svg)](https://github.com/sakrfaisal/anki-toolbox/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sakrfaisal/anki-toolbox?style=flat-square&color=2563eb)](https://github.com/sakrfaisal/anki-toolbox/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0d9488?style=flat-square)](LICENSE)
+
+![Anki Toolbox — Browser-local workbench for Anki .apkg decks](public/og-image.png)
+
 Privacy-first, browser-local toolkit for inspecting, editing, converting, and diffing Anki `.apkg` decks. All parsing, editing, and export run locally inside the browser using WebAssembly and Web Workers — deck data never leaves your device.
 
 **Live site:** [https://app.ankitoolbox.workers.dev](https://app.ankitoolbox.workers.dev)
